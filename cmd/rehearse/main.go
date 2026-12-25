@@ -175,9 +175,13 @@ func confirm(ctx context.Context, r *report, wanted bool, answers io.Reader, out
 			changing = append(changing, s.Name)
 		}
 	}
-	name := ask(fmt.Sprintf("\nThis changes the live stack, not the copy: %s.\n"+
+	migration := ""
+	if r.Migration != "" {
+		migration = fmt.Sprintf("It also runs the migration command of %s on the live data.\n", r.Migration)
+	}
+	name := ask(fmt.Sprintf("\nThis changes the live stack, not the copy: %s.\n%s"+
 		"There is no automatic way back, so make sure you have a backup.\n"+
-		"Type the stack's name (%s) to apply the update: ", strings.Join(changing, ", "), r.Stack))
+		"Type the stack's name (%s) to apply the update: ", strings.Join(changing, ", "), migration, r.Stack))
 	if name != r.Stack {
 		if ctx.Err() == nil {
 			fmt.Fprintln(out, "That isn't the stack's name, so nothing was applied.")

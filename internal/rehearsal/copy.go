@@ -123,7 +123,7 @@ func (r *rehearsal) create(ctx context.Context, file []byte, updated bool) error
 			return fmt.Errorf("the copy of %s wasn't started, because %s", c.service(), problem)
 		}
 	}
-	for _, s := range r.services {
+	for _, s := range r.all() {
 		want, image := s.count, s.beforeImage
 		if updated {
 			image = s.afterImage
@@ -223,7 +223,14 @@ func (p problem) String() string { return p.text }
 func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]problem, error) {
 	limited, cancel := context.WithTimeout(ctx, r.settings.Timeout)
 	defer cancel()
-	upErr := r.compose(limited, file, "up", "--detach", "--no-recreate", "--pull", "never")
+	args := []string{"up", "--detach", "--no-recreate", "--pull", "never"}
+	if updated && r.migration != nil {
+		// Without names, this would run the migration again.
+		for _, s := range r.services {
+			args = append(args, s.name)
+		}
+	}
+	upErr := r.compose(limited, file, args...)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

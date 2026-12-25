@@ -257,6 +257,8 @@ timeout: 90s
 		"ignore_changes: [/logs]":           "service:/path",
 		"checks: {app: {status: 200}}":      "http address",
 		"checks: {web: {http: http://web}}": "web",
+		"migrate: {service: redis}":         "redis",
+		"migrate: {command: [x]}":           "migrate names",
 		"timeout: -1s":                      "negative",
 		"timeout: soon":                     "soon",
 	} {

@@ -18,15 +18,23 @@ import (
 // about exceptions and extra checks.
 const SettingsFile = "rehearse.yml"
 
-// Settings are the contents of rehearse.yml. Everything except Checks and
-// Timeout makes the rehearsal less complete, so the report repeats it.
+// Settings are the contents of rehearse.yml. The exceptions make
+// the rehearsal less complete, so the report repeats them.
 type Settings struct {
 	StartEmpty     []string         `yaml:"start_empty"`     // services whose stored data doesn't matter
 	ReadOnly       []string         `yaml:"read_only"`       // host folders the copy reads directly
 	IgnoreChanges  []string         `yaml:"ignore_changes"`  // service:/path, where files may change during the copy
 	WithoutDevices []string         `yaml:"without_devices"` // services to run without their hardware
 	Checks         map[string]Check `yaml:"checks"`
+	Migrate        *Migration       `yaml:"migrate"`
 	Timeout        time.Duration    `yaml:"timeout"`
+}
+
+// Migration is a command that migrates the app's data, for apps that don't do
+// that when they start.
+type Migration struct {
+	Service string   `yaml:"service"` // whose image and settings the command uses
+	Command []string `yaml:"command"` // the service's own if empty
 }
 
 // Check is a web request that shows whether a service works.
@@ -97,6 +105,9 @@ func (s *Settings) validate(cfg *Config) error {
 			c.Status = 200
 			s.Checks[name] = c
 		}
+	}
+	if s.Migrate != nil {
+		errs = append(errs, known("migrate", s.Migrate.Service))
 	}
 	if s.Timeout < 0 {
 		errs = append(errs, errors.New("timeout can't be negative"))

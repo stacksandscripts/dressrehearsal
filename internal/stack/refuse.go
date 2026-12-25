@@ -108,7 +108,7 @@ func Refusals(p *Project, cfg *Config, s *Settings, host *Host) []Refusal {
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Services)) {
 		svc := cfg.Services[name]
-		if !inUse[name] && isSet(svc["profiles"]) {
+		if migrates := s.Migrate != nil && s.Migrate.Service == name; !inUse[name] && isSet(svc["profiles"]) && !migrates {
 			continue // an optional service nobody has turned on
 		}
 		for _, reason := range refuseService(svc, host, slices.Contains(s.WithoutDevices, name)) {

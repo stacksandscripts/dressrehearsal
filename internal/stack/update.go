@@ -63,6 +63,11 @@ func Changes(ctx context.Context, d docker.Runner, p *Project, cfg *Config) ([]C
 	return changes, nil
 }
 
+// Unused describes a service that has no container, such as an optional one.
+func Unused(ctx context.Context, d docker.Runner, cfg *Config, name string) (Change, error) {
+	return change(ctx, d, name, cfg, nil)
+}
+
 func change(ctx context.Context, d docker.Runner, name string, cfg *Config, live []Container) (Change, error) {
 	svc := cfg.Services[name]
 	c := Change{Service: name, Added: len(live) == 0, Stopped: len(live) > 0, BuiltLocally: isSet(svc["build"])}

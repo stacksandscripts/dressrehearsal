@@ -160,14 +160,18 @@ checks:
     http: http://app:8080/login
     status: 200
     contains: "Sign in"
+migrate:                        # only if the app doesn't migrate its data when it starts
+  service: app                  # may be an optional one, behind a profile
+  command: [npm, run, migrate]  # leave out to use the service's own
 timeout: 10m
 ```
 
-Every entry here except `checks` and `timeout` is repeated in the report as something that was not fully tested. A misspelled setting or an unknown service is an error, not ignored.
+Every entry here except `checks`, `migrate` and `timeout` is repeated in the report as something that was not fully tested. A misspelled setting or an unknown service is an error, not ignored.
 
 - `start_empty` covers a service's volumes and the folders it writes to. Its read-only mounts and single files, such as a configuration file, are still copied. Storage that an unlisted service also uses can't start empty.
 - `read_only` folders are refused if they hold a socket or device.
-- `timeout` applies to each version separately. The default is 10 minutes.
+- `timeout` applies to each version separately, and to the migration. The default is 10 minutes.
+- `migrate` works like `docker compose run <service> <command>`. It runs once in every rehearsal of an update, on the copy: first the updated versions of what the service lists under `depends_on` start, then the command runs, then the rest of the update starts. If the command fails, so does the update. Applying the update does the same on the live stack, where the old app keeps running during the migration, as it would by hand. If the command fails there, the rest of the update isn't applied, and its container is kept for its logs.
 
 ## Isolating the copy
 

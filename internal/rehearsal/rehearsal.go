@@ -53,16 +53,17 @@ type Input struct {
 }
 
 type rehearsal struct {
-	d        docker.Runner
-	run      *sandbox.Run
-	settings *stack.Settings
-	redactor *stack.Redactor
-	services []*service
-	world    *world
-	copies   *sandbox.Copies
-	volumes  map[string]bool // that containers of the copy may use
-	binds    map[string]bool // host paths that they may read
-	pages    map[string]int  // status of each start page that worked before the update
+	d         docker.Runner
+	run       *sandbox.Run
+	settings  *stack.Settings
+	redactor  *stack.Redactor
+	services  []*service
+	migration *service // runs the command that migrates the data, if there is one
+	world     *world
+	copies    *sandbox.Copies
+	volumes   map[string]bool // that containers of the copy may use
+	binds     map[string]bool // host paths that they may read
+	pages     map[string]int  // status of each start page that worked before the update
 }
 
 // Run rehearses the update and removes everything it created. An error means the
@@ -120,6 +121,9 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 		}
 		r.services = append(r.services, s)
 	}
+	if r.migration, err = r.newMigration(ctx, in); err != nil {
+		return out, err
+	}
 	out.NotTested = notTested(in)
 	if err := r.images(ctx); err != nil {
 		return out, err
@@ -130,11 +134,11 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	}
 	out.Bytes, out.Copied = r.copies.Bytes, r.copies.Taken
 
-	before, err := r.world.compose(r.services, false)
+	before, err := r.world.compose(r.all(), false)
 	if err != nil {
 		return out, err
 	}
-	after, err := r.world.compose(r.services, true)
+	after, err := r.world.compose(r.all(), true)
 	if err != nil {
 		return out, err
 	}
@@ -163,11 +167,24 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	if err := r.create(ctx, after, true); err != nil {
 		return out, err
 	}
-	if problems, err = r.start(ctx, after, true); err != nil {
-		return out, err
+	step := "the update works on the copy"
+	if r.migration != nil {
+		if problems, err = r.migrate(ctx, after); err != nil {
+			return out, err
+		}
+		if len(problems) > 0 {
+			step = "the migration ran on the copy"
+		} else {
+			in.Step("the migration ran on the copy", true)
+		}
+	}
+	if len(problems) == 0 {
+		if problems, err = r.start(ctx, after, true); err != nil {
+			return out, err
+		}
 	}
 	if len(problems) > 0 {
-		in.Step("the update works on the copy", false)
+		in.Step(step, false)
 		if slices.ContainsFunc(problems, func(p problem) bool { return p.broken }) {
 			out.Verdict = Failed
 		}
@@ -196,7 +213,7 @@ func (r *rehearsal) images(ctx context.Context) error {
 	if err := r.run.CheckRoom(ctx); err != nil {
 		return err
 	}
-	for _, s := range r.services {
+	for _, s := range r.all() {
 		c := s.change
 		if len(s.live) > 0 {
 			s.beforeImage, s.afterImage = s.live[0].ImageID, s.live[0].ImageID
@@ -205,6 +222,8 @@ func (r *rehearsal) images(ctx context.Context) error {
 			}
 		}
 		switch {
+		case s.base != nil:
+			s.afterImage = s.base.afterImage
 		case c.BuiltLocally && c.Added:
 			return fmt.Errorf("%s: is new and has to be built, which this version can't rehearse", s.name)
 		case c.BuiltLocally || !c.ImageChanged && !c.Added:
@@ -242,7 +261,7 @@ func (r *rehearsal) images(ctx context.Context) error {
 
 // prepare builds the networks and the storage for the copy.
 func (r *rehearsal) prepare(ctx context.Context, in Input) error {
-	st, err := planStorage(r.services, in.Settings, func(name string) bool { return r.run.HasVolume(ctx, name) })
+	st, err := planStorage(r.all(), in.Settings, func(name string) bool { return r.run.HasVolume(ctx, name) })
 	if err != nil {
 		return err
 	}
@@ -262,7 +281,7 @@ func (r *rehearsal) prepare(ctx context.Context, in Input) error {
 			return fmt.Errorf("%s: the check for %s can't work, because that service isn't running on a network", stack.SettingsFile, name)
 		}
 	}
-	if w.networks, err = r.run.Networks(ctx, networkNames(r.services, in.Config)); err != nil {
+	if w.networks, err = r.run.Networks(ctx, networkNames(r.all(), in.Config)); err != nil {
 		return err
 	}
 	in.Step("the copy is cut off from the network", true)
@@ -289,7 +308,7 @@ func (r *rehearsal) prepare(ctx context.Context, in Input) error {
 		w.places[src] = place{path: src.Path}
 		r.binds[src.Path] = true
 	}
-	for _, s := range r.services {
+	for _, s := range r.all() {
 		for _, m := range slices.Concat(s.before, s.after) {
 			key := s.name + ":" + m.target
 			if m.tmpfs != nil || (m.source != sandbox.Source{}) || w.fresh[key] != "" {

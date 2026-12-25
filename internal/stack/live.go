@@ -50,6 +50,26 @@ func Up(ctx context.Context, d docker.Runner, p *Project, services []string) err
 	return err
 }
 
+// Migrate runs a service's migration command on the live stack, after updating
+// what it depends on. The container is kept if the command fails, for its logs.
+// started is false if the command never ran.
+func Migrate(ctx context.Context, d docker.Runner, p *Project, dependencies []string, service string, command []string, name string) (started bool, err error) {
+	if len(dependencies) > 0 {
+		if err := Up(ctx, d, p, dependencies); err != nil {
+			return false, err
+		}
+	}
+	args := append(p.composeArgs(), "run", "--no-TTY", "--pull", "never", "--name", name, service)
+	_, _, err = d.Run(ctx, append(args, command...)...)
+	if err != nil {
+		_, _, missing := d.Run(ctx, "container", "inspect", name)
+		return missing == nil, err
+	}
+	// It worked, so a container that stays behind is only untidy.
+	d.Run(ctx, "container", "rm", name)
+	return true, nil
+}
+
 // ImageID returns the exact image that a name stands for on this machine, or
 // nothing if there isn't one.
 func ImageID(ctx context.Context, d docker.Runner, ref string) string {
