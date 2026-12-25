@@ -1,0 +1,146 @@
+//go:build integration
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stacksandscripts/dressrehearsal/internal/docker"
+)
+
+// These tests use the real Docker on this machine and a throwaway registry, so
+// that a new version can be published while a stack is running.
+
+const project = "dressrehearsal-test"
+
+func dockerCmd(t *testing.T, args ...string) string {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("docker", args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("docker %s: %v\n%s", strings.Join(args, " "), err, &stderr)
+	}
+	return strings.TrimSpace(stdout.String())
+}
+
+// publish pushes a tiny image whose content is version, then forgets the tag.
+func publish(t *testing.T, ref, version string) {
+	t.Helper()
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "version"), version)
+	write(t, filepath.Join(dir, "Dockerfile"), "FROM alpine:3\nCOPY version /version\nCMD [\"sleep\", \"300\"]\n")
+	const tmp = "dressrehearsal-test-build"
+	dockerCmd(t, "build", "--quiet", "--tag", tmp, dir)
+	dockerCmd(t, "tag", tmp, ref+"-push")
+	dockerCmd(t, "push", "--quiet", ref+"-push")
+	dockerCmd(t, "buildx", "imagetools", "create", "--tag", ref, ref+"-push")
+	dockerCmd(t, "rmi", tmp, ref+"-push")
+}
+
+func write(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fingerprint captures everything on the host that a check must not change.
+func fingerprint(t *testing.T) string {
+	t.Helper()
+	var b strings.Builder
+	for _, args := range [][]string{
+		{"ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Image}} {{.State}}"},
+		{"images", "--all", "--no-trunc", "--digests", "--format", "{{.Repository}}:{{.Tag}} {{.Digest}} {{.ID}}"},
+		{"network", "ls", "--no-trunc", "--quiet"},
+		{"volume", "ls", "--quiet"},
+	} {
+		fmt.Fprintln(&b, dockerCmd(t, args...))
+	}
+	return b.String()
+}
+
+func rehearse(t *testing.T, arg string) (int, string) {
+	t.Helper()
+	before := fingerprint(t)
+	var out bytes.Buffer
+	code := run(t.Context(), docker.CLI{}, []string{arg}, &out, &out)
+	if after := fingerprint(t); after != before {
+		t.Errorf("rehearse %s changed the host\nbefore:\n%s\nafter:\n%s", arg, before, after)
+	}
+	if strings.Contains(out.String(), "hunter2") {
+		t.Errorf("a secret was printed:\n%s", out.String())
+	}
+	return code, out.String()
+}
+
+func expect(t *testing.T, arg string, wantCode int, want ...string) {
+	t.Helper()
+	code, out := rehearse(t, arg)
+	if code != wantCode {
+		t.Errorf("rehearse %s: exit code %d, want %d\n%s", arg, code, wantCode, out)
+	}
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Errorf("rehearse %s: output lacks %q\n%s", arg, w, out)
+		}
+	}
+}
+
+func TestAgainstRealStack(t *testing.T) {
+	registry := dockerCmd(t, "run", "--detach", "--rm", "--publish", "127.0.0.1::5000", "registry:2")
+	t.Cleanup(func() { dockerCmd(t, "rm", "--force", "--volumes", registry) })
+	port := dockerCmd(t, "port", registry, "5000/tcp")
+	ref := "localhost" + port[strings.LastIndex(port, ":"):] + "/app"
+
+	file := filepath.Join(t.TempDir(), "compose.yml")
+	compose := func(tag, extra string) {
+		write(t, file, fmt.Sprintf(`
+services:
+  app:
+    image: %s:%s
+    init: true
+    environment: {PASSWORD: hunter2}
+    volumes: ["data:/data"]
+%s
+volumes: {data: {}}
+`, ref, tag, extra))
+	}
+	up := func() { dockerCmd(t, "compose", "-p", project, "-f", file, "up", "--detach", "--quiet-pull") }
+
+	publish(t, ref+":1", "one")
+	compose("1", "")
+	up()
+	t.Cleanup(func() {
+		dockerCmd(t, "compose", "-p", project, "down", "--volumes", "--rmi", "all", "--timeout", "0")
+	})
+
+	expect(t, project, exitSafe, "unchanged", "Nothing to update")
+	expect(t, file, exitSafe, "Nothing to update")
+	expect(t, "no-such-stack", exitCantTell, "no running stack")
+
+	publish(t, ref+":1", "two")
+	expect(t, project, exitCantTell, "sha256:", " -> ", "there is an update")
+
+	publish(t, ref+":2", "three")
+	compose("2", "")
+	expect(t, project, exitCantTell, ref+":1 -> "+ref+":2")
+
+	compose("2", "    labels: {a: b}\n  extra:\n    image: "+ref+":2\n")
+	expect(t, project, exitCantTell, "new service")
+
+	compose("1", "    privileged: true\n")
+	expect(t, project, exitCantTell, "can't be rehearsed safely", "app: runs as privileged")
+
+	compose("missing", "")
+	expect(t, project, exitCantTell, "couldn't look up")
+
+	write(t, file, "services: {app: {image: hunter2, nonsense: hunter2}}\n")
+	expect(t, project, exitCantTell, "Compose can't read")
+}

@@ -1,15 +1,13 @@
 # Dress Rehearsal: version one design
 
-Status: **draft, waiting for approval.** No code gets written until this is approved.
+Status: **approved on 2026-12-25.** Changes to it go through a pull request.
 
-## Decisions to confirm
+## Decisions
 
-These are proposals, not settled choices. Everything below assumes the recommended answer.
-
-| # | Question | Recommendation |
+| # | Question | Decision |
 |---|---|---|
 | 1 | Language? | Go, shipped as a single binary. Compose and the Docker client are written in Go. |
-| 2 | Version-one scope? | One Linux host, Postgres and SQLite, command line only. "Linux only" is new: Docker Desktop on Mac and Windows adds a virtual machine between the tool and the data. |
+| 2 | Version-one scope? | One Linux host, Postgres and SQLite, command line only. Not Docker Desktop, which adds a virtual machine between the tool and the data. |
 | 3 | Can a result be "safe" when the user has told the tool to skip something, such as a Redis cache? | Yes, but the report lists every skipped item next to the result. Without this, any stack with Redis could only ever get "can't tell". |
 | 4 | How does freshdock fit in? | Run `rehearse` before freshdock, not from its hook. See [Working with updaters](#working-with-updaters): the hook idea in the original brief does not work as described. |
 
@@ -73,9 +71,13 @@ FAILED: this update would probably break nextcloud.
 
 This covers both a moving tag such as `latest` and a version number the user just edited. If nothing differs, the tool says so and exits 0 without copying anything.
 
+Other edits to the Compose file count too, because applying the update would also apply them. Compose stores a fingerprint of each service's settings on its container, and the tool compares that with the file (tested).
+
+Checking for a new version asks the registry for its digest through Docker's buildx plugin, using the user's existing registry logins. Nothing is downloaded at this point.
+
 New images are downloaded **by digest**, the exact fingerprint of an image. A normal `docker compose pull` would move the live stack's local tag, so an unrelated `docker compose up` could then apply the untested update. Downloading by digest leaves the tag alone (tested).
 
-Services built from a local `build:` section keep their current image in the rehearsal, and the report says their rebuild was not tested.
+Services built from a local `build:` section keep their current image in the rehearsal, and the report says their rebuild was not tested. If nothing else changed, the result is "can't tell", not "nothing to update".
 
 ## The flow
 
@@ -177,7 +179,7 @@ The network is not the only way out, so the copy's configuration is also changed
 
 ### When it refuses
 
-The result is "can't tell", with the reason, for: `privileged`, added capabilities, host networking, sharing the host's or an outside container's namespaces, a mounted Docker socket, and Swarm-only features. Any of these could let the copy reach the live system, or can't be copied faithfully. Devices are refused too unless listed under `without_devices`, since a USB stick or GPU may be in use by the live stack.
+The result is "can't tell", with the reason, for: `privileged`, added capabilities, host networking, sharing the host's or an outside container's namespaces, a mounted Docker socket (or a folder that contains it), Docker's own data folder, `/dev`, `/proc` or `/sys`, weakened security options, and Swarm-only features. The same goes for services that still have a container but are gone from the Compose file. Any of these could let the copy reach the live system, or can't be copied faithfully. Devices are refused too unless listed under `without_devices`, since a USB stick or GPU may be in use by the live stack.
 
 Compose settings the tool does not recognise are also refused, rather than ignored.
 
