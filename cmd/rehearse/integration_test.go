@@ -9,13 +9,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
+	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
 )
 
 // These tests use the real Docker on this machine and a throwaway registry, so
 // that a new version can be published while a stack is running.
+
+// The program copies and restarts itself, so the test binary has to be able to
+// stand in for it.
+func TestMain(m *testing.M) {
+	if code, handled := sandbox.Internal(os.Args[1:], os.Stdin, os.Stdout); handled {
+		os.Exit(code)
+	}
+	if os.Getenv("REHEARSE_TEST_MAIN") != "" {
+		main()
+	}
+	os.Exit(m.Run())
+}
 
 const project = "dressrehearsal-test"
 
@@ -126,7 +141,13 @@ volumes: {data: {}}
 	expect(t, "no-such-stack", exitCantTell, "no running stack")
 
 	publish(t, ref+":1", "two")
-	expect(t, project, exitCantTell, "sha256:", " -> ", "there is an update")
+	expect(t, project, exitCantTell, "sha256:", " -> ", "there is an update",
+		"cut off from the network", "cleaned up")
+
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, 900 * time.Millisecond} {
+		interrupt(t, syscall.SIGINT, delay)
+		interrupt(t, syscall.SIGKILL, delay)
+	}
 
 	publish(t, ref+":2", "three")
 	compose("2", "")
@@ -143,4 +164,49 @@ volumes: {data: {}}
 
 	write(t, file, "services: {app: {image: hunter2, nonsense: hunter2}}\n")
 	expect(t, project, exitCantTell, "Compose can't read")
+}
+
+// interrupt runs rehearse as a separate process, sends it a signal once it has
+// started creating things, and waits until everything it made is gone.
+func interrupt(t *testing.T, sig syscall.Signal, delay time.Duration) {
+	t.Helper()
+	before := fingerprint(t)
+	var out bytes.Buffer
+	cmd := exec.Command("/proc/self/exe", project)
+	cmd.Env = append(os.Environ(), "REHEARSE_TEST_MAIN=1")
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ours := func() string {
+		return dockerCmd(t, "images", "--quiet", "--filter", "label=dressrehearsal.run") +
+			dockerCmd(t, "network", "ls", "--quiet", "--filter", "label=dressrehearsal.run") +
+			dockerCmd(t, "ps", "--all", "--quiet", "--filter", "label=dressrehearsal.run")
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for ours() == "" {
+		if time.Now().After(deadline) {
+			cmd.Process.Kill()
+			t.Fatalf("it never created anything:\n%s", &out)
+		}
+	}
+	time.Sleep(delay)
+	cmd.Process.Signal(sig)
+	cmd.Wait()
+	if sig != syscall.SIGKILL {
+		// Later signals can arrive once it is already tidying up, which is fine.
+		interrupted := delay > 0 || strings.Contains(out.String(), "interrupted")
+		if cmd.ProcessState.ExitCode() != exitCantTell || !interrupted {
+			t.Errorf("%v after %v: %v\n%s", sig, delay, cmd.ProcessState, &out)
+		}
+		if left := ours(); left != "" {
+			t.Errorf("%v after %v: left %s", sig, delay, left)
+		}
+	}
+	for ours() != "" && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if after := fingerprint(t); after != before {
+		t.Errorf("%v after %v left something behind\nbefore:\n%s\nafter:\n%s", sig, delay, before, after)
+	}
 }

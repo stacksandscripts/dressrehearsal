@@ -29,7 +29,7 @@ type Host struct {
 func ReadHost(ctx context.Context, d docker.Runner) (*Host, error) {
 	out, stderr, err := d.Run(ctx, "info", "--format", "{{json .}}")
 	if err != nil {
-		return nil, withReason("couldn't reach Docker", err, stderr)
+		return nil, docker.Error("couldn't reach Docker", err, stderr)
 	}
 	var info struct {
 		OSType, OperatingSystem, DockerRootDir string
@@ -48,7 +48,7 @@ func ReadHost(ctx context.Context, d docker.Runner) (*Host, error) {
 	// The CLI has already taken DOCKER_HOST and DOCKER_CONTEXT into account here.
 	out, stderr, err = d.Run(ctx, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 	if err != nil {
-		return nil, withReason("couldn't find out where Docker is running", err, stderr)
+		return nil, docker.Error("couldn't find out where Docker is running", err, stderr)
 	}
 	socket, local := strings.CutPrefix(strings.TrimSpace(string(out)), "unix://")
 	if !local {

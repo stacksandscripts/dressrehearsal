@@ -161,7 +161,11 @@ Each network in the stack becomes a new Docker network that is both `internal` a
 | A live container's address | blocked | blocked |
 | A program on the host, through the network's gateway | **reached** | blocked |
 
-Before any app starts, a probe tries all three routes. If any gets through, or the probe can't run, the run stops with "can't tell".
+Before any app starts, a probe tries all three routes, plus looking up a public name. If any gets through, or the probe can't run, the run stops with "can't tell". The live containers are not contacted: a temporary container on an ordinary network stands in for them.
+
+The probe must also reach another container on its own network. Otherwise a broken network would look like an isolated one. Separately, the tool checks that this machine has no address on the network, because a firewall could hide that from the probe.
+
+The probe is the `rehearse` program itself, copied into a temporary image, so there is no second image to download or trust. This needs a build without system libraries (`CGO_ENABLED=0`).
 
 The network is not the only way out, so the copy's configuration is also changed:
 
@@ -220,7 +224,7 @@ Everything created carries a label with the run's ID. Clean-up deletes only by t
 | The tool is killed or crashes | A small background process that notices the tool has gone |
 | Power loss or reboot | The next run, or `rehearse --cleanup`. The copy does not restart, but its data stays on disk until then. |
 
-A lock file per run stops clean-up from removing a rehearsal that is still going. Downloaded images are removed unless they were already present or the update was applied.
+A second label records which process owns the run, so clean-up never removes a rehearsal that is still going, even one started by another user. If it can't be sure, it leaves the run alone and says so. Downloaded images are removed unless they were already present or the update was applied.
 
 ## Secrets
 
@@ -280,7 +284,7 @@ Build order, one pull request each:
 
 Left to the builder: package layout, the Go libraries used, exact wording, and tuning the default timings.
 
-To settle during step 2: the oldest Docker version with `isolated` gateway mode. The probe refuses to continue where it doesn't work.
+There is no fixed minimum Docker version. Where `isolated` gateway mode doesn't work, the checks above stop the run and suggest updating Docker.
 
 ## Before public release
 

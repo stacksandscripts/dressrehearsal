@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 type Config struct {
 	Services  map[string]map[string]json.RawMessage
 	TopLevel  []string          // top-level sections in use
+	Networks  []string          // names used inside the file, such as "default"
 	Hashes    map[string]string // Compose's own fingerprint of each service's settings
 	UnsetVars []string          // variables the file uses that have no value here
 }
@@ -45,6 +47,11 @@ func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, erro
 	if json.Unmarshal(out, &top) != nil || json.Unmarshal(top["services"], &cfg.Services) != nil {
 		return nil, errors.New("couldn't understand the resolved Compose file")
 	}
+	var networks map[string]json.RawMessage
+	if isSet(top["networks"]) && json.Unmarshal(top["networks"], &networks) != nil {
+		return nil, errors.New("couldn't understand the resolved Compose file")
+	}
+	cfg.Networks = slices.Sorted(maps.Keys(networks))
 	for name, v := range top {
 		if isSet(v) {
 			cfg.TopLevel = append(cfg.TopLevel, name)

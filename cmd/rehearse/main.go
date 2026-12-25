@@ -10,11 +10,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
+	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
 	"github.com/stacksandscripts/dressrehearsal/internal/stack"
 )
 
@@ -25,20 +27,27 @@ const (
 )
 
 const usage = `Usage: rehearse <stack>
+       rehearse --cleanup
 
 Try the update before it goes live.
 
 <stack> is a name from "docker compose ls", or a path to the Compose file of a
 running stack.
 
-This early version only finds the update and checks that the stack can be
-rehearsed. It doesn't run the rehearsal yet, and it changes nothing.
+This early version finds the update, checks that the stack can be rehearsed, and
+tests that a copy would be cut off from the network. It doesn't run the
+rehearsal yet, and it never touches the live stack.
 
-Exit codes: 0 nothing to update, 2 can't tell.
+--cleanup removes anything left by a run that was interrupted.
+
+Exit codes: 0 nothing to update (or cleaned up), 2 can't tell.
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if code, handled := sandbox.Internal(os.Args[1:], os.Stdin, os.Stdout); handled {
+		os.Exit(code)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	code := run(ctx, docker.CLI{}, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
@@ -48,11 +57,15 @@ func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.
 	flags := flag.NewFlagSet("rehearse", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, usage) }
+	cleanup := flags.Bool("cleanup", false, "")
 	if err := flags.Parse(args); err != nil {
 		// Asking for help isn't a "safe" result, so even this doesn't exit 0.
 		return exitCantTell
 	}
-	if flags.NArg() != 1 {
+	if *cleanup && flags.NArg() == 0 {
+		return sweep(ctx, d, stdout)
+	}
+	if *cleanup || flags.NArg() != 1 {
 		fmt.Fprint(stderr, usage)
 		return exitCantTell
 	}
@@ -98,7 +111,59 @@ func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (in
 	if err != nil {
 		return 0, err
 	}
-	return report(out, project, cfg, changes), nil
+	if code := report(out, project, cfg, changes); code == exitSafe {
+		return code, nil
+	}
+	if !slices.ContainsFunc(changes, stack.Change.Changed) {
+		return exitCantTell, nil
+	}
+	if err := isolate(ctx, d, cfg, out); err != nil {
+		return 0, err
+	}
+	fmt.Fprintln(out, "\nCAN'T TELL: there is an update, but this version can't run the rehearsal yet.")
+	fmt.Fprintln(out, "  Your live stack was not changed.")
+	return exitCantTell, nil
+}
+
+// isolate builds the networks a copy would use, proves nothing can get out of
+// them, and removes them again.
+func isolate(ctx context.Context, d docker.Runner, cfg *stack.Config, out io.Writer) (err error) {
+	if _, _, err := sandbox.Sweep(ctx, d); err != nil {
+		return err
+	}
+	run, err := sandbox.Start(ctx, d)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := run.Close(ctx); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		} else if err == nil {
+			fmt.Fprintln(out, "  ✓ cleaned up")
+		}
+	}()
+	if _, err := run.Networks(ctx, cfg.Networks); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "  ✓ a copy would be cut off from the network")
+	return nil
+}
+
+func sweep(ctx context.Context, d docker.Runner, out io.Writer) int {
+	cleaned, active, err := sandbox.Sweep(ctx, d)
+	if len(cleaned) > 0 {
+		fmt.Fprintf(out, "Removed what was left of %d interrupted run(s).\n", len(cleaned))
+	} else if err == nil {
+		fmt.Fprintln(out, "Nothing to clean up.")
+	}
+	if len(active) > 0 {
+		fmt.Fprintf(out, "Left %d run(s) alone because they may still be going: %s\n", len(active), strings.Join(active, ", "))
+	}
+	if err != nil {
+		fmt.Fprintf(out, "Clean-up failed: %v\n", err)
+		return exitCantTell
+	}
+	return exitSafe
 }
 
 func report(out io.Writer, p *stack.Project, cfg *stack.Config, changes []stack.Change) int {
@@ -124,7 +189,7 @@ func report(out io.Writer, p *stack.Project, cfg *stack.Config, changes []stack.
 
 	switch {
 	case updates:
-		fmt.Fprintln(out, "CAN'T TELL: there is an update, but this version can't run the rehearsal yet.")
+		return exitCantTell // the caller goes on to rehearse it
 	case built:
 		fmt.Fprintln(out, "CAN'T TELL: no other updates, but services built on this machine can't be checked for one.")
 	default:
