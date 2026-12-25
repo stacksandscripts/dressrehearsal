@@ -215,6 +215,8 @@ Compose settings the tool does not recognise are also refused, rather than ignor
 
 **Checks:** every service that was running is still running, without restarts, for 60 seconds; health checks pass; `http` checks from `rehearse.yml` pass. HTTP checks run from a helper on the isolated network. They don't follow redirects, which usually lead to the public address, and they accept any certificate.
 
+**Start pages:** a health check often shows no more than that a process is running. So the tool also opens `/` on every TCP port that a container opens, according to the Compose file or the image, up to 20 for each service. A page that worked with the current version (any web answer below status 500) has to work after the update too. Redirects are followed by their path only, on the same service. Pages that didn't work before don't count, and a working start page alone isn't enough for "safe". This was added after a trial with a real app: its update needed database migrations that a separate command runs, the health check still passed, and every page gave a server error.
+
 A health check may fail for up to 3 minutes before it counts, because some apps report as unhealthy while they migrate. A service that is meant to finish, such as a migration job, passes when it exits without an error.
 
 The first round uses the current images with the Compose file as it is now, because Docker has no complete record of the old file. Storage is mounted as in the live containers.

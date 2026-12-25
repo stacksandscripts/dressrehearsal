@@ -28,7 +28,7 @@ If there is an update, the tool copies the stack's data into temporary volumes, 
 
 If the result isn't "safe", the copy's logs are saved in `~/.local/state/dressrehearsal`. Known secrets are blanked out, but read them before you share them. `--json` prints the report as JSON.
 
-An updated service needs a health check for a "safe" result. If it has none, add a web check in `rehearse.yml`, beside the Compose file:
+If a service's start page works before the update, it has to work after it too. That can show a problem that a health check misses, but an updated service still needs a health check for a "safe" result. If it has none, add a web check in `rehearse.yml`, beside the Compose file:
 
 ```yaml
 checks:

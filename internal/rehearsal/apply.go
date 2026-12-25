@@ -38,6 +38,7 @@ func (r *rehearsal) apply(ctx context.Context, in Input) *Applied {
 	problems, err := r.hold(ctx, limited, target{
 		containers: func(ctx context.Context) ([]container, error) { return r.projectContainers(ctx, in.Project.Name) },
 		webChecks:  r.liveWebChecks,
+		pages:      r.liveBrokenPages,
 		updated:    true,
 	}, upErr)
 	if err == nil && len(problems) == 0 {
@@ -120,12 +121,21 @@ func (r *rehearsal) runsRehearsed(ctx context.Context, in Input) error {
 // liveWebChecks makes the requests from rehearse.yml to the live stack, from
 // beside each service, so that names work as they do for the service itself.
 func (r *rehearsal) liveWebChecks(ctx context.Context, all []container) ([]problem, error) {
-	return r.request(ctx, func(s *service) string {
+	return r.request(ctx, beside(all))
+}
+
+func (r *rehearsal) liveBrokenPages(ctx context.Context, all []container) ([]problem, error) {
+	return r.brokenPages(ctx, all, beside(all))
+}
+
+// beside finds the network of a service's own container.
+func beside(all []container) func(*service) string {
+	return func(s *service) string {
 		for _, c := range all {
 			if c.service() == s.name && c.State.Status == "running" {
 				return "container:" + c.ID
 			}
 		}
 		return ""
-	})
+	}
 }

@@ -278,6 +278,16 @@ func TestLook(t *testing.T) {
 			}
 		})
 	}
+	// Compose gave up, and a service that keeps crashing is just being started again.
+	crashing := container{RestartCount: 3}
+	crashing.Config.Labels = map[string]string{labelService: "app"}
+	if err := json.Unmarshal([]byte(`{"Status": "running", "Health": {"Status": "starting"}}`), &crashing.State); err != nil {
+		t.Fatal(err)
+	}
+	between := &rehearsal{services: []*service{build(t, "app", `{}`, &stack.Settings{}, stack.Container{})}}
+	if _, problems, _ := between.look([]container{crashing}, true, nil); len(problems) != 1 || !problems[0].broken {
+		t.Errorf("between two crashes: got %v", problems)
+	}
 	r := &rehearsal{services: []*service{job}}
 	if _, problems, _ := r.look(nil, true, newWatch()); len(problems) != 1 {
 		t.Errorf("a missing container wasn't noticed: %v", problems)

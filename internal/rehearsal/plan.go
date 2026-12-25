@@ -27,6 +27,13 @@ type service struct {
 	before, after             []mount
 	beforeImage, afterImage   string
 	startEmpty, withoutDevice bool
+	published                 []port
+}
+
+// port is one that the Compose file publishes.
+type port struct {
+	Target   int
+	Protocol string
 }
 
 // mount is storage for a container of the copy.
@@ -66,7 +73,7 @@ func newService(c stack.Change, live []stack.Container, cfg *stack.Config, s *st
 	}
 	var deploy struct{ Replicas *int }
 	var entries []json.RawMessage
-	if !svc.read("deploy", &deploy) || !svc.read("scale", &svc.count) || !svc.read("volumes", &entries) {
+	if !svc.read("deploy", &deploy) || !svc.read("scale", &svc.count) || !svc.read("volumes", &entries) || !svc.read("ports", &svc.published) {
 		return fail("couldn't read its settings")
 	}
 	if deploy.Replicas != nil {

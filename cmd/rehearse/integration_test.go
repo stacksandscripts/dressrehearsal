@@ -313,6 +313,11 @@ services:
 	compose("3", health)
 	expect(t, project, exitFailed, "error code 3")
 
+	// The health check passes, but the page people open is broken.
+	publish(t, ref+":7", "alpine:3", page+"touch /tmp/ok; serve '500 Oops'\n")
+	compose("7", health+"\n    expose: [8080]")
+	expect(t, project, exitFailed, "app's start page worked before the update, but gives a server error after it (status 500)")
+
 	// Without a health check, starting proves nothing.
 	publish(t, ref+":4", "alpine:3", page+"serve '500 Oops'\n")
 	compose("4", "{disable: true}")
