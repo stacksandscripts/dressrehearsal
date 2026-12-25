@@ -1,0 +1,289 @@
+# Dress Rehearsal: version one design
+
+Status: **draft, waiting for approval.** No code gets written until this is approved.
+
+## Decisions to confirm
+
+These are proposals, not settled choices. Everything below assumes the recommended answer.
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | Language? | Go, shipped as a single binary. Compose and the Docker client are written in Go. |
+| 2 | Version-one scope? | One Linux host, Postgres and SQLite, command line only. "Linux only" is new: Docker Desktop on Mac and Windows adds a virtual machine between the tool and the data. |
+| 3 | Can a result be "safe" when the user has told the tool to skip something, such as a Redis cache? | Yes, but the report lists every skipped item next to the result. Without this, any stack with Redis could only ever get "can't tell". |
+| 4 | How does freshdock fit in? | Run `rehearse` before freshdock, not from its hook. See [Working with updaters](#working-with-updaters): the hook idea in the original brief does not work as described. |
+
+## Why this exists
+
+Updaters change the live app, then restore the old container if the new one won't start. If the new version already changed the database, the old version may no longer be able to read it. Dress Rehearsal runs the update on a copy first, so that failure happens somewhere harmless.
+
+It is for anyone running Docker Compose on a single Linux server, at home or in the cloud. A rented cloud server works the same as a machine at home.
+
+An app that keeps its data in a managed database, such as Amazon RDS, gets "can't tell" in version one, because the isolated copy cannot reach it. Restoring a snapshot into a temporary database could be a later addition, but it needs cloud credentials and costs money on each run.
+
+**Goals:** catch updates that would break the stack, without touching the live one, and explain the result plainly.
+
+**Not in version one:** dashboard, multiple hosts, Kubernetes, Swarm, databases other than Postgres and SQLite, managed databases, scheduling, backups, rollback.
+
+**It has failed as a project if** it says "safe" about an update that then breaks for a reason it could have seen.
+
+## What the user sees
+
+```
+$ rehearse nextcloud
+
+Rehearsing nextcloud (3 services, 4.2 GB to copy)
+  app    nextcloud:31    sha256:1f0c… -> sha256:9ab2…
+  db     postgres:16     unchanged
+  cache  redis:7         unchanged, starts empty (rehearse.yml)
+
+  ✓ copied data              1m 12s
+  ✓ copy is cut off from the network
+  ✓ current version works on the copy
+  ✓ update applied to the copy
+  ✗ app: health check failing after 3m
+
+FAILED: this update would probably break nextcloud.
+  Your live stack was not changed.
+  Logs from the copy: ~/.local/state/dressrehearsal/7f3a/app.log
+```
+
+`<stack>` is a Compose project name as shown by `docker compose ls`, or a path to a Compose file whose project is running.
+
+| Command | What it does |
+|---|---|
+| `rehearse <stack>` | Rehearses. In a terminal, a "safe" result offers to apply, defaulting to no. |
+| `rehearse <stack> --apply` | Rehearses, then applies only if the result is "safe". |
+| `rehearse <stack> --json` | Prints the report as JSON. |
+| `rehearse --cleanup` | Removes anything left by an interrupted run. |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Safe (and applied, if asked) |
+| 1 | Failed |
+| 2 | Can't tell, including any error in the tool itself |
+| 3 | Rehearsal was safe, but applying it to the live stack failed |
+
+`--cleanup` is a flag so that a stack can have any name.
+
+## What counts as "the update"
+
+- **Before:** the exact images the live containers are running now.
+- **After:** the images named in the Compose file on disk, at whatever version the registry serves now.
+
+This covers both a moving tag such as `latest` and a version number the user just edited. If nothing differs, the tool says so and exits 0 without copying anything.
+
+New images are downloaded **by digest**, the exact fingerprint of an image. A normal `docker compose pull` would move the live stack's local tag, so an unrelated `docker compose up` could then apply the untested update. Downloading by digest leaves the tag alone (tested).
+
+Services built from a local `build:` section keep their current image in the rehearsal, and the report says their rebuild was not tested.
+
+## The flow
+
+1. **Look.** Read the running containers and the Compose file. Stop here with "can't tell" if the stack contains something [version one can't rehearse](#when-it-refuses).
+2. **Check room.** Estimate the copy size. Stop unless the disk would keep at least 10% or 5 GB free, whichever is larger, because filling the disk would hurt the live stack.
+3. **Download** the new images by digest.
+4. **Copy the data** into new volumes.
+5. **Build an isolated network** and prove that it is isolated.
+6. **Start the copy on the current version** and run the checks. If they fail here, the copy is not a fair test, so the result is "can't tell", not "failed".
+7. **Update the copy** to the new images, on the same copied data, so real migrations run.
+8. **Run the checks again** and decide.
+9. **Clean up**, then report.
+10. **Apply**, only if chosen.
+
+Step 6 roughly doubles the start-up time. It is worth it: without it, an app that never works offline looks like a broken update, and a check that proves nothing goes unnoticed.
+
+## Copying data
+
+The live volumes are mounted **read-only** in a short-lived helper container that has no network. The operating system then enforces "never write to live data".
+
+### Postgres
+
+Use `pg_basebackup`, run inside the live database container and streamed out to the new volume. It produces a consistent copy of the running server's files and leaves no files behind.
+
+**Why not `pg_dump`?** It would create a false "safe". A dump loads happily into a newer major version, but the live data directory does not. Tested with a Postgres 16 database updated to 17:
+
+| Copy method | Result on Postgres 17 |
+|---|---|
+| `pg_dump`, restored | Works, all rows present. **Wrong answer.** |
+| `pg_basebackup` | `database files are incompatible with server`. **What the live stack would do.** |
+
+- It needs a database user with replication rights. The official image's default user has them. If the copy fails, the result is "can't tell"; the tool never falls back to `pg_dump`.
+- It is not completely invisible: Postgres does a checkpoint and some extra reading. It does not change user data.
+- Extra tablespaces are not supported in version one.
+
+### SQLite
+
+Find SQLite files by their header, not their name. Copy each with SQLite's online backup API, then run `PRAGMA integrity_check` on the copy.
+
+- With a program writing constantly in WAL mode, this worked from a read-only mount (tested).
+- A WAL-mode database that nothing has open cannot be opened from a read-only mount (tested). For that case, open it as `immutable`, and accept the copy only if no `-wal` or `-shm` file appeared and the file did not change meanwhile.
+- In the older rollback-journal mode, reading can briefly block the live app's writes. Copy in small batches with pauses, and give up with "can't tell" after a fixed number of restarts.
+
+### Everything else
+
+Other files are copied normally, keeping owners and permissions. If a file changes while being copied, the result is "can't tell" unless the user listed that path as skippable. This also catches databases the tool does not recognise.
+
+The database and the other files are copied moments apart, so an upload made in between may appear in one and not the other. The report says when each copy was taken.
+
+Known files from unsupported databases (MySQL, MariaDB, MongoDB, Redis and similar) mean "can't tell" unless declared in `rehearse.yml`.
+
+### `rehearse.yml`
+
+An optional file beside the Compose file. Most stacks should not need it.
+
+```yaml
+start_empty: [cache]            # services whose stored data doesn't matter
+read_only:                      # too big to copy: the copy reads the live files
+  - /srv/photos                 # and cannot write to them
+ignore_changes: [app:/data/logs]
+without_devices: [app]          # rehearse without its hardware
+checks:
+  app:
+    http: http://app:8080/login
+    status: 200
+    contains: "Sign in"
+timeout: 10m
+```
+
+Every entry here is repeated in the report as something that was not fully tested.
+
+## Isolating the copy
+
+The copy holds real credentials, so it must not be able to reach anything real.
+
+Each network in the stack becomes a new Docker network that is both `internal` and in `isolated` gateway mode. **`internal` alone is not enough.** Tested on Docker 29.10:
+
+| From the copy, reaching… | `internal` only | `internal` + `isolated` |
+|---|---|---|
+| The internet | blocked | blocked |
+| A live container's address | blocked | blocked |
+| A program on the host, through the network's gateway | **reached** | blocked |
+
+Before any app starts, a probe tries all three routes. If any gets through, or the probe can't run, the run stops with "can't tell".
+
+The network is not the only way out, so the copy's configuration is also changed:
+
+| Setting | In the copy | Why |
+|---|---|---|
+| Labels | Removed | Traefik and similar tools watch labels and could send live visitors to the copy |
+| Published ports | Removed | They would clash with the live stack |
+| Mounted sockets | Not mounted | A socket is a direct line to a live service, whatever the network rules say |
+| Bind mounts | Point to a copy, or to live files read-only if declared | No route to writing live data |
+| `container_name` | Removed, kept as a network alias | Names must be unique |
+| Fixed IP addresses | Removed | Avoids clashes |
+| External networks and volumes | Replaced with isolated copies | They belong to other stacks |
+| Restart policy | `on-failure`, limited tries | A copy must not come back after a reboot |
+| CPU and memory | Capped, low priority | The live stack comes first |
+
+### When it refuses
+
+The result is "can't tell", with the reason, for: `privileged`, added capabilities, host networking, sharing the host's or an outside container's namespaces, a mounted Docker socket, and Swarm-only features. Any of these could let the copy reach the live system, or can't be copied faithfully. Devices are refused too unless listed under `without_devices`, since a USB stick or GPU may be in use by the live stack.
+
+Compose settings the tool does not recognise are also refused, rather than ignored.
+
+## Deciding the result
+
+**Checks:** every service that was running is still running, without restarts, for 60 seconds; health checks pass; `http` checks from `rehearse.yml` pass. HTTP checks run from a helper on the isolated network.
+
+| Result | When |
+|---|---|
+| **Safe** | The current version passed on the copy, the new version passed too, and every updated service was covered by a health check or an `http` check |
+| **Failed** | The current version passed, and the new version did not |
+| **Can't tell** | Everything else |
+
+In particular, these are "can't tell":
+
+- An updated service has neither kind of check. "It started" does not show that it works. The report suggests an `http` check to add.
+- The app was still starting, or migrating, when time ran out.
+- A Postgres or SQLite table that had rows is missing or empty after the update. This may be a normal migration, so the user should look.
+- Any copy, isolation or clean-up step failed.
+
+"Safe" means "this update worked on a copy of your data, with these checks". It cannot promise that every feature works, or that parts needing the internet do. The report says so in one line.
+
+## Applying
+
+Before touching the live stack, confirm that its running images and Compose file are the same as when the rehearsal started. If not, stop.
+
+Then point the local tags at the **rehearsed** digests and run `docker compose up -d --pull never`. Compose picks up the re-pointed tag and replaces the container (tested), so the user gets exactly what was rehearsed even if a newer image has come out since.
+
+Afterwards, run the same health checks on the live stack and report. There is no automatic rollback in version one, because restoring an old image over a migrated database is the problem this tool exists to avoid. The prompt reminds the user to have a backup.
+
+## Cleaning up
+
+Everything created carries a label with the run's ID. Clean-up deletes only by that label, never by name.
+
+| How the run ends | What cleans up |
+|---|---|
+| Normally, on an error, or on Ctrl+C | The tool itself |
+| The tool is killed or crashes | A small background process that notices the tool has gone |
+| Power loss or reboot | The next run, or `rehearse --cleanup`. The copy does not restart, but its data stays on disk until then. |
+
+A lock file per run stops clean-up from removing a rehearsal that is still going. Downloaded images are removed unless they were already present or the update was applied.
+
+## Secrets
+
+- The resolved Compose configuration contains passwords. It stays in memory and is passed to Compose through standard input, never written to disk.
+- Reports never include environment values or log lines.
+- Logs from the copy are saved only when the result isn't "safe", readable only by the user, with known secret values blanked out. An app can still log a secret the tool doesn't know about, so the report warns before anyone shares them.
+
+## Working with updaters
+
+The brief assumed freshdock's pre-update hook could call `rehearse`, with exit code 75 deferring the update. [freshdock's documentation](https://docs.freshdock.dev/print.html) says otherwise:
+
+- The hook runs **inside the old app container**, which has neither `rehearse` nor access to Docker. Granting that access would be a security risk.
+- Exit code 75 is Watchtower's convention. freshdock skips the update on any non-zero exit.
+
+What works in version one is running `rehearse` first and updating only on exit 0:
+
+```
+rehearse nextcloud && freshdock recreate <container>
+```
+
+There is a small gap: freshdock may fetch a newer image than the one rehearsed. `rehearse nextcloud --apply` has no such gap. A hook that runs on the host would be a good later proposal to freshdock.
+
+## Approaches considered
+
+**Product shape** (the standalone tool was chosen earlier):
+
+- **Standalone command-line tool.** Small, and works beside any updater.
+- **A feature inside freshdock.** Less code, but its maintainers decide what gets in.
+- **A full updater with a dashboard.** Much longer to build, in a crowded field.
+
+**How to make the copy:**
+
+- **Copy through each database's own tools (proposed).** Works on any disk and never pauses the live stack. Each database needs its own support.
+- **Filesystem snapshots (ZFS, Btrfs, LVM).** Instant and covers every database, but many servers don't have them. A good later addition.
+- **Stop the stack, copy, restart.** Simplest and works with everything, but causes downtime and breaks the rule against changing the live stack.
+
+## Building and testing it
+
+Tests run against real Docker and real Compose stacks. The most important ones try to make the tool say "safe" when it shouldn't:
+
+- a Postgres major version jump, and a migration that breaks the app
+- an app that starts but serves errors, and one with no health check
+- a copy that tries to reach the internet, the host and a live container
+- databases under constant writes during the copy
+- killing the tool at every step, then checking that nothing is left behind
+- fingerprinting live data, containers, tags and networks before and after a rehearsal
+
+Build order, one pull request each:
+
+1. Read a stack, find the update, and refuse what can't be rehearsed.
+2. Isolated network, probe and clean-up.
+3. File and SQLite copying.
+4. Postgres copying.
+5. The two-stage run, checks and result.
+6. Report, JSON and secret handling.
+7. Apply.
+
+Left to the builder: package layout, the Go libraries used, exact wording, and tuning the default timings.
+
+To settle during step 2: the oldest Docker version with `isolated` gateway mode. The probe refuses to continue where it doesn't work.
+
+## Before public release
+
+- Recheck GitHub for competing tools.
+- Ask people who run Compose servers, for example on r/selfhosted, whether they would use it.
+- Check domains, Docker Hub, Homebrew and trademarks for the name.
+- Choose a licence.
+- Run it on real updates for one to two weeks.
