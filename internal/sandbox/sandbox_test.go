@@ -118,3 +118,52 @@ func TestNetworkSetup(t *testing.T) {
 		t.Errorf("a container's own address was treated as this machine: %v", got)
 	}
 }
+
+func TestGroup(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(dir+"/a/b", 0o755)
+	os.MkdirAll(dir+"/ab", 0o755)
+	os.WriteFile(dir+"/a/f", nil, 0o600)
+	p := func(s string) Source { return Source{Path: dir + s} }
+
+	where := map[Source]Copied{}
+	got, err := group([]Source{p("/a/b"), {Volume: "v"}, p("/a"), p("/a/f"), p("/ab"), {Volume: "v"}}, where)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Source{{Volume: "v"}, p("/a"), p("/ab")}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if _, err := group([]Source{p("/missing")}, map[Source]Copied{}); err == nil {
+		t.Error("accepted a folder that doesn't exist")
+	}
+}
+
+func TestEnoughRoom(t *testing.T) {
+	const gb = 1 << 30
+	for _, tc := range []struct {
+		need, free, total int64
+		ok                bool
+	}{
+		{1 * gb, 7 * gb, 20 * gb, true},
+		{3 * gb, 7 * gb, 20 * gb, false},     // would leave less than 5 GB
+		{10 * gb, 50 * gb, 1000 * gb, false}, // would leave less than a tenth
+		{0, 1 * gb, 20 * gb, false},
+	} {
+		if err := enoughRoom(tc.need, tc.free, tc.total); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+	for n, want := range map[int64]string{12: "12 bytes", 1500: "1.5 KB", 999_999: "1.0 MB", 4_200_000_000: "4.2 GB"} {
+		if got := Size(n); got != want {
+			t.Errorf("Size(%d) = %s, want %s", n, got, want)
+		}
+	}
+}
+
+func TestMountFlagKeepsOddPaths(t *testing.T) {
+	got := mountFlag([]string{"type=bind", `src=/a, "b"`})
+	if want := `type=bind,"src=/a, ""b"""`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}

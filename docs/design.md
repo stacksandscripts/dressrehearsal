@@ -84,8 +84,8 @@ Services built from a local `build:` section keep their current image in the reh
 1. **Look.** Read the running containers and the Compose file. Stop here with "can't tell" if the stack contains something [version one can't rehearse](#when-it-refuses).
 2. **Check room.** Estimate the copy size. Stop unless the disk would keep at least 10% or 5 GB free, whichever is larger, because filling the disk would hurt the live stack.
 3. **Download** the new images by digest.
-4. **Copy the data** into new volumes.
-5. **Build an isolated network** and prove that it is isolated.
+4. **Build an isolated network** and prove that it is isolated. This takes seconds, so it comes before the slow part.
+5. **Copy the data** into new volumes.
 6. **Start the copy on the current version** and run the checks. If they fail here, the copy is not a fair test, so the result is "can't tell", not "failed".
 7. **Update the copy** to the new images, on the same copied data, so real migrations run.
 8. **Run the checks again** and decide.
@@ -120,12 +120,15 @@ Find SQLite files by their header, not their name. Copy each with SQLite's onlin
 - With a program writing constantly in WAL mode, this worked from a read-only mount (tested).
 - A WAL-mode database that nothing has open cannot be opened from a read-only mount (tested). For that case, open it as `immutable`, and accept the copy only if no `-wal` or `-shm` file appeared and the file did not change meanwhile.
 - In the older rollback-journal mode, reading can briefly block the live app's writes. Copy in small batches with pauses, and give up with "can't tell" after a fixed number of restarts.
+- A database mounted as a single file, without its folder, is refused. SQLite keeps recent writes in companion files beside it, which would be out of sight.
 
 ### Everything else
 
-Other files are copied normally, keeping owners and permissions. If a file changes while being copied, the result is "can't tell" unless the user listed that path as skippable. This also catches databases the tool does not recognise.
+Other files are copied normally, keeping owners and permissions. Once everything in a volume or folder is copied, every file is compared with how it was at the start. If any has changed or gone, the result is "can't tell" unless the user listed that path as skippable. Checking them all at the end also catches databases the tool does not recognise that spread over many files.
 
-The database and the other files are copied moments apart, so an upload made in between may appear in one and not the other. The report says when each copy was taken.
+Folders that services share stay shared in the copy, including a folder mounted from inside another one. Sockets, pipes and devices are left out.
+
+Databases are copied first and the other files moments later, so an upload made in between may appear among the files and not in the database. The report says when each copy was taken.
 
 Known files from unsupported databases (MySQL, MariaDB, MongoDB, Redis and similar) mean "can't tell" unless declared in `rehearse.yml`.
 
@@ -278,7 +281,7 @@ Build order, one pull request each:
 2. Isolated network, probe and clean-up.
 3. File and SQLite copying.
 4. Postgres copying.
-5. The two-stage run, checks and result.
+5. The two-stage run, checks, `rehearse.yml` and result.
 6. Report, JSON and secret handling.
 7. Apply.
 
@@ -291,5 +294,5 @@ There is no fixed minimum Docker version. Where `isolated` gateway mode doesn't 
 - Recheck GitHub for competing tools.
 - Ask people who run Compose servers, for example on r/selfhosted, whether they would use it.
 - Check domains, Docker Hub, Homebrew and trademarks for the name.
-- Choose a licence.
+- Choose a licence, and include the notices of the libraries used.
 - Run it on real updates for one to two weeks.

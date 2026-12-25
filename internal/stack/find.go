@@ -33,6 +33,15 @@ type Container struct {
 	ImageRef   string // the name it was started with
 	ConfigHash string
 	Running    bool
+	Mounts     []Mount
+}
+
+// Mount is storage that a live container uses.
+type Mount struct {
+	Type        string // "bind", "volume" or "tmpfs"
+	Name        string // of a volume
+	Source      string // path on the host
+	Destination string // path in the container
 }
 
 // Project is a Compose project that is running on this host.
@@ -45,8 +54,9 @@ type Project struct {
 }
 
 type inspected struct {
-	Image string
-	State struct{ Running bool }
+	Image  string
+	State  struct{ Running bool }
+	Mounts []Mount
 
 	Config struct {
 		Image  string
@@ -102,6 +112,7 @@ func Find(ctx context.Context, d docker.Runner, arg string) (*Project, error) {
 			ImageRef:   c.Config.Image,
 			ConfigHash: l[labelConfigHash],
 			Running:    c.State.Running,
+			Mounts:     c.Mounts,
 		})
 	}
 	if !running {
