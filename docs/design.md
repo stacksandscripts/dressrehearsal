@@ -57,8 +57,8 @@ FAILED: this update would probably break nextcloud.
 
 | Command | What it does |
 |---|---|
-| `rehearse <stack>` | Rehearses. In a terminal, a "safe" result offers to apply, defaulting to no. |
-| `rehearse <stack> --apply` | Rehearses, then applies only if the result is "safe". |
+| `rehearse <stack>` | Rehearses. In a terminal, a "safe" result offers to apply, defaulting to no, and a yes is confirmed by typing the stack's name. |
+| `rehearse <stack> --apply` | Rehearses, then applies only if the result is "safe". In a terminal, the stack's name still has to be typed. In a script, or with `--json`, nothing is asked. |
 | `rehearse <stack> --json` | Prints the report as JSON, and progress on standard error. |
 | `rehearse --cleanup` | Removes anything left by an interrupted run. |
 
@@ -245,7 +245,7 @@ Then point the local tags at the **rehearsed** digests and run `docker compose u
 
 This step ignores Ctrl+C, because stopping half-way could leave the stack down.
 
-Afterwards, run the same checks on the live stack, confirm that it runs the rehearsed images, and report. The web checks run from a temporary container beside the service. There is no automatic rollback in version one, because restoring an old image over a migrated database is the problem this tool exists to avoid. The prompt reminds the user to have a backup.
+Afterwards, run the same checks on the live stack, confirm that it runs the rehearsed images, and report. The web checks run from a temporary container beside the service. There is no automatic rollback in version one, because restoring an old image over a migrated database is the problem this tool exists to avoid. The confirmation reminds the user to have a backup.
 
 ## Cleaning up
 

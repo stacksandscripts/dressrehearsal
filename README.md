@@ -15,7 +15,7 @@ CGO_ENABLED=0 go build ./cmd/rehearse
 ./rehearse <stack>
 ```
 
-`<stack>` is a name from `docker compose ls`, or a path to the Compose file of a running stack. Your live stack is only changed if you say so: after a "safe" result in a terminal, it asks whether to apply the update, and `--apply` does that without asking. It applies exactly the images that were rehearsed, then checks the live stack. There is no automatic way back.
+`<stack>` is a name from `docker compose ls`, or a path to the Compose file of a running stack. Your live stack is only changed if you say so: after a "safe" result in a terminal, it asks whether to apply the update, and you confirm by typing the stack's name. `--apply` skips the first question. In a script, it applies a safe update without asking. It applies exactly the images that were rehearsed, then checks the live stack. There is no automatic way back.
 
 If there is an update, the tool copies the stack's data into temporary volumes, then removes them again. It stops first if that would leave the disk less than a tenth, or 5 GB, free. If a run is cut short by a power failure, `./rehearse --cleanup` removes what it left.
 

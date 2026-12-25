@@ -487,10 +487,15 @@ volumes: {data: {}}
 	if after := fingerprint(t); after != before {
 		t.Errorf("saying no changed the host\nbefore:\n%s\nafter:\n%s", before, after)
 	}
+	code, out = try("y\ny\n")
+	check(code, exitSafe, out, "Type the stack's name ("+project+")", "nothing was applied")
+	if after := fingerprint(t); after != before {
+		t.Errorf("a wrong name changed the host\nbefore:\n%s\nafter:\n%s", before, after)
+	}
 	var out2 bytes.Buffer
 	code = run(t.Context(), docker.CLI{}, []string{project}, readerFunc(func(p []byte) (int, error) {
 		publish(t, ref+":1", "alpine:3", "echo three >> /data/log\n"+works)
-		return copy(p, "yes\n"), nil
+		return copy(p, "yes\n"+project+"\n"), nil
 	}), &out2, &out2)
 	check(code, exitSafe, out2.String(), "SAFE", "✓ the live stack works", "APPLIED: "+project+" runs the update")
 	if got := live("cat /data/log"); got != "one\ntwo" {
@@ -519,7 +524,7 @@ volumes: {data: {}}
 	before = fingerprint(t)
 	code = run(t.Context(), docker.CLI{}, []string{project}, readerFunc(func(p []byte) (int, error) {
 		compose("4", "y")
-		return copy(p, "y\n"), nil
+		return copy(p, "y\n"+project+"\n"), nil
 	}), &out2, &out2)
 	check(code, exitApplyFailed, out2.String(), "NOT APPLIED", "Compose configuration changed", "Your live stack was not changed")
 	if after := fingerprint(t); after != before {
@@ -537,7 +542,7 @@ volumes: {data: {}}
 	publish(t, ref+":6", "alpine:3", crash)
 	compose("6", "x")
 	dockerCmd(t, "compose", "-p", project, "exec", "app", "touch", "/tmp/ok")
-	code, out = try("yes\n", "--apply")
+	code, out = try(project+"\n", "--apply")
 	if code == exitSafe || strings.Contains(out, "APPLIED") || strings.Contains(out, "Applying") {
 		t.Errorf("exit code %d\n%s", code, out)
 	}

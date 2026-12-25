@@ -44,9 +44,10 @@ there, then the update, and says whether that worked. Exceptions and extra check
 go in rehearse.yml, beside the Compose file.
 
 The live stack is only touched if you say so. In a terminal, a safe result offers
-to apply the update.
+to apply the update, and you confirm by typing the stack's name.
 
---apply applies the update without asking, if the result is safe.
+--apply applies the update if the result is safe. In a terminal, you still type
+the stack's name. In a script, or with --json, nothing is asked.
 --json prints the result as JSON, and progress on standard error.
 --cleanup removes anything left by a run that was interrupted.
 
@@ -101,18 +102,21 @@ func run(ctx context.Context, d docker.Runner, args []string, answers io.Reader,
 	}
 	var decide func() bool
 	switch {
-	case *apply && *asJSON:
-		decide = func() bool { return true }
-	case *apply:
-		decide = func() bool {
-			r.writeResult(stdout)
-			fmt.Fprintln(stdout, "\nApplying it to the live stack. This can't be interrupted.")
-			return true
+	case *asJSON || answers == nil:
+		// Nobody can answer, so only --apply counts as a yes.
+		if *apply {
+			decide = func() bool {
+				if !*asJSON {
+					r.writeResult(stdout)
+					fmt.Fprint(stdout, applying)
+				}
+				return true
+			}
 		}
-	case answers != nil && !*asJSON:
+	default:
 		decide = func() bool {
 			r.writeResult(stdout)
-			return confirm(ctx, answers, stdout)
+			return confirm(ctx, r, *apply, answers, stdout)
 		}
 	}
 	redactor, err := check(ctx, d, flags.Arg(0), r, decide)
@@ -138,22 +142,50 @@ func run(ctx context.Context, d docker.Runner, args []string, answers io.Reader,
 	return r.ExitCode
 }
 
-// confirm asks whether to apply the update. Anything but a clear yes means no.
-func confirm(ctx context.Context, answers io.Reader, out io.Writer) bool {
-	fmt.Fprint(out, "\nApply this update to the live stack now? There is no automatic way back, so\nmake sure you have a backup. [y/N] ")
-	line := make(chan string, 1)
-	go func() {
-		text, _ := bufio.NewReader(answers).ReadString('\n')
-		line <- text
-	}()
-	select {
-	case <-ctx.Done():
-		fmt.Fprintln(out)
-		return false
-	case text := <-line:
-		text = strings.ToLower(strings.TrimSpace(text))
-		return text == "y" || text == "yes"
+const applying = "\nApplying it to the live stack. This can't be interrupted.\n"
+
+// confirm asks twice whether to apply the update: a question, unless --apply
+// already answered it, and then the stack's name, which nobody types by habit.
+func confirm(ctx context.Context, r *report, wanted bool, answers io.Reader, out io.Writer) bool {
+	lines := bufio.NewReader(answers)
+	ask := func(question string) string {
+		fmt.Fprint(out, question)
+		line := make(chan string, 1)
+		go func() {
+			text, _ := lines.ReadString('\n')
+			line <- strings.TrimSpace(text)
+		}()
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(out)
+			return ""
+		case text := <-line:
+			return text
+		}
 	}
+
+	if !wanted {
+		if a := strings.ToLower(ask("\nApply this update to the live stack now? [y/N] ")); a != "y" && a != "yes" {
+			return false
+		}
+	}
+	var changing []string
+	for _, s := range r.Services {
+		if s.ImageChanged || s.SettingsChanged || s.Added {
+			changing = append(changing, s.Name)
+		}
+	}
+	name := ask(fmt.Sprintf("\nThis changes the live stack, not the copy: %s.\n"+
+		"There is no automatic way back, so make sure you have a backup.\n"+
+		"Type the stack's name (%s) to apply the update: ", strings.Join(changing, ", "), r.Stack))
+	if name != r.Stack {
+		if ctx.Err() == nil {
+			fmt.Fprintln(out, "That isn't the stack's name, so nothing was applied.")
+		}
+		return false
+	}
+	fmt.Fprint(out, applying)
+	return true
 }
 
 // check fills in the report. An error means "can't tell". The redactor is nil if
