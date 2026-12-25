@@ -25,6 +25,7 @@ type Report struct {
 	Bytes     int64    // size of everything that would be copied
 	Files     int      // regular files, including databases
 	Databases []string // SQLite files, relative to the mount
+	Postgres  []Postgres
 	Skipped   []string // sockets, pipes and devices, which can't be copied
 	Problems  []string // reasons not to copy it
 
@@ -70,7 +71,14 @@ func Scan(src, dst string) (Report, error) {
 			r.Problems = append(r.Problems, fmt.Sprintf("holds %s (%s), which this version can't copy", what, e.rel))
 		}
 		if base == "PG_VERSION" && exists(filepath.Join(src, filepath.Dir(e.rel), "global", "pg_control")) {
-			r.Problems = append(r.Problems, "holds a Postgres database, which this version can't copy yet")
+			pg, inUse, err := readPostgres(src, filepath.Dir(e.rel))
+			if err != nil {
+				return r, err
+			}
+			// Without a server, it is just files that nobody is writing to.
+			if inUse {
+				r.Postgres = append(r.Postgres, pg)
+			}
 		}
 		switch mode := e.info.Mode(); {
 		case mode.IsRegular():
@@ -94,9 +102,10 @@ func Scan(src, dst string) (Report, error) {
 	return r, nil
 }
 
-// Copy copies the mount at src into the empty folder dst.
-func Copy(src, dst string) error {
-	entries, err := walk(src)
+// Copy copies the mount at src into the empty folder dst. Folders listed in
+// leaveEmpty are created but not filled, because something else will do that.
+func Copy(src, dst string, leaveEmpty ...string) error {
+	entries, err := walk(src, leaveEmpty...)
 	if err != nil {
 		return err
 	}
@@ -197,7 +206,7 @@ func Copy(src, dst string) error {
 	return unchanged(src, files)
 }
 
-func walk(root string) ([]entry, error) {
+func walk(root string, skipInside ...string) ([]entry, error) {
 	var all []entry
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(root, path)
@@ -212,6 +221,9 @@ func walk(root string) ([]entry, error) {
 			return readError(rel, err)
 		}
 		all = append(all, entry{rel, info, info.Sys().(*syscall.Stat_t)})
+		if d.IsDir() && slices.Contains(skipInside, rel) {
+			return fs.SkipDir
+		}
 		return nil
 	})
 	return all, err

@@ -149,7 +149,7 @@ func prepare(ctx context.Context, d docker.Runner, p *stack.Project, cfg *stack.
 	fmt.Fprintln(out, "  ✓ the copy is cut off from the network")
 
 	started := time.Now()
-	copies, err := run.Copy(ctx, sources(p))
+	copies, err := run.Copy(ctx, live(p))
 	if err != nil {
 		return err
 	}
@@ -157,20 +157,28 @@ func prepare(ctx context.Context, d docker.Runner, p *stack.Project, cfg *stack.
 	return nil
 }
 
-// sources lists the storage the live containers use. It comes from the
+// live describes the stack's containers for copying. Their storage comes from the
 // containers, not the Compose file, so it includes volumes that only the images
 // ask for.
-func sources(p *stack.Project) []sandbox.Source {
-	var all []sandbox.Source
+func live(p *stack.Project) []sandbox.Container {
+	var all []sandbox.Container
 	for _, c := range p.Containers {
+		lc := sandbox.Container{
+			ID:               c.ID,
+			Image:            c.ImageID,
+			Running:          c.Running,
+			PostgresUser:     c.Getenv("POSTGRES_USER"),
+			PostgresPassword: c.Getenv("POSTGRES_PASSWORD"),
+		}
 		for _, m := range c.Mounts {
 			switch m.Type {
 			case "volume":
-				all = append(all, sandbox.Source{Volume: m.Name})
+				lc.Mounts = append(lc.Mounts, sandbox.Mount{Source: sandbox.Source{Volume: m.Name}, Destination: m.Destination})
 			case "bind":
-				all = append(all, sandbox.Source{Path: m.Source})
+				lc.Mounts = append(lc.Mounts, sandbox.Mount{Source: sandbox.Source{Path: m.Source}, Destination: m.Destination})
 			}
 		}
+		all = append(all, lc)
 	}
 	return all
 }

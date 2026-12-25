@@ -85,10 +85,14 @@ func (r *Run) Close(ctx context.Context) error {
 // container returns the arguments for running this program in a container with
 // as little access as possible. Flags can loosen that, since the last one wins.
 func (r *Run) container(network string, flags []string, args ...string) []string {
+	return r.containerFrom(r.helper, network, flags, args...)
+}
+
+func (r *Run) containerFrom(image, network string, flags []string, args ...string) []string {
 	return slices.Concat([]string{"run"}, r.labels, []string{
 		"--network", network, "--pull", "never", "--user", "65534:65534", "--read-only",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m",
-	}, flags, []string{r.helper}, args)
+	}, flags, []string{image}, args)
 }
 
 func validID(id string) bool {

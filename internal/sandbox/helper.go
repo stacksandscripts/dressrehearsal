@@ -25,6 +25,7 @@ const (
 	cmdReap   = "__reap"
 	cmdScan   = "__scan"
 	cmdCopy   = "__copy"
+	cmdSame   = "__same_postgres"
 )
 
 const (
@@ -59,13 +60,16 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 			return 1, true
 		}
 		return 0, true
-	case cmdScan, cmdCopy:
+	case cmdScan, cmdCopy, cmdSame:
 		var res helperResult
 		var err error
-		if args[0] == cmdScan {
+		switch args[0] {
+		case cmdScan:
 			res.Report, err = copier.Scan(liveDir, copyDir)
-		} else {
-			err = copier.Copy(liveDir, copyDir)
+		case cmdCopy:
+			err = copier.Copy(liveDir, copyDir, args[1:]...)
+		case cmdSame:
+			err = copier.SamePostgres(liveDir, copyDir, strings.Join(args[1:], " "))
 		}
 		if err != nil {
 			res.Error = err.Error()
