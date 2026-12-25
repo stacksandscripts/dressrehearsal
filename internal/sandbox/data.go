@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/copier"
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
@@ -56,8 +57,15 @@ type Copies struct {
 	Where    map[Source]Copied
 	Bytes    int64
 	Postgres []string // IDs of the live containers whose Postgres data was copied
+	Taken    []Taken  // in the order they were made
 
 	sqlite map[Source][]string // databases found in each source that has any
+}
+
+// Taken says when a source was copied.
+type Taken struct {
+	Source     Source
+	Start, End time.Time
 }
 
 // CopyInput says what to copy.
@@ -137,6 +145,7 @@ func (r *Run) Copy(ctx context.Context, in CopyInput) (*Copies, error) {
 		return cmp.Compare(kind(reports[a]), kind(reports[b]))
 	})
 	for _, s := range groups {
+		start := time.Now()
 		volume := result.Where[s].Volume
 		opt := copier.Options{Ignore: ignored(in.Ignore, s)}
 		for _, pg := range reports[s].Postgres {
@@ -155,6 +164,7 @@ func (r *Run) Copy(ctx context.Context, in CopyInput) (*Copies, error) {
 				return nil, err
 			}
 		}
+		result.Taken = append(result.Taken, Taken{s, start, time.Now()})
 	}
 	// Sources that sit inside another one share its copy.
 	for s, c := range result.Where {

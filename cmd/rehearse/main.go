@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -13,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
 	"github.com/stacksandscripts/dressrehearsal/internal/rehearsal"
@@ -28,7 +28,7 @@ const (
 	exitCantTell = 2
 )
 
-const usage = `Usage: rehearse <stack>
+const usage = `Usage: rehearse <stack> [--json]
        rehearse --cleanup
 
 Try the update before it goes live.
@@ -40,6 +40,7 @@ It copies the stack and its data into an isolated place, runs the current versio
 there, then the update, and says whether that worked. The live stack is never
 touched. Exceptions and extra checks go in rehearse.yml, beside the Compose file.
 
+--json prints the result as JSON, and progress on standard error.
 --cleanup removes anything left by a run that was interrupted.
 
 Exit codes: 0 safe, nothing to update or cleaned up; 1 failed; 2 can't tell.
@@ -60,11 +61,13 @@ func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, usage) }
 	cleanup := flags.Bool("cleanup", false, "")
-	if err := flags.Parse(args); err != nil {
+	asJSON := flags.Bool("json", false, "")
+	// Flags may also come after the name of the stack.
+	if err := flags.Parse(flagsFirst(args)); err != nil {
 		// Asking for help isn't a "safe" result, so even this doesn't exit 0.
 		return exitCantTell
 	}
-	if *cleanup && flags.NArg() == 0 {
+	if *cleanup && !*asJSON && flags.NArg() == 0 {
 		return sweep(ctx, d, stdout)
 	}
 	if *cleanup || flags.NArg() != 1 {
@@ -72,85 +75,96 @@ func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.
 		return exitCantTell
 	}
 
-	code, err := check(ctx, d, flags.Arg(0), stdout)
+	r := newReport(flags.Arg(0), stdout)
+	if *asJSON {
+		r.progress = stderr
+	}
+	redactor, err := check(ctx, d, flags.Arg(0), r)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			err = errors.New("interrupted")
 		}
-		fmt.Fprintf(stdout, "CAN'T TELL: %v\n  Your live stack was not changed.\n", err)
-		return exitCantTell
+		r.Result = resultCantTell
+		r.Reasons = append(r.Reasons, strings.Split(err.Error(), "\n")...)
 	}
-	return code
+	r.finish(redactor)
+	if *asJSON {
+		if err := r.writeJSON(stdout); err != nil {
+			fmt.Fprintf(stderr, "couldn't write the report: %v\n", err)
+			return exitCantTell
+		}
+	} else {
+		r.writeResult(stdout)
+	}
+	return r.ExitCode
 }
 
-func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (int, error) {
+// check fills in the report. An error means "can't tell". The redactor is nil if
+// it failed before any secret was read.
+func check(ctx context.Context, d docker.Runner, name string, r *report) (*stack.Redactor, error) {
 	host, err := stack.ReadHost(ctx, d)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	project, err := stack.Find(ctx, d, name)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	r.Stack = project.Name
 	cfg, err := stack.LoadConfig(ctx, d, project)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	redactor := stack.Secrets(project, cfg)
 	settings, err := stack.LoadSettings(project, cfg)
 	if err != nil {
-		return 0, err
+		return redactor, err
 	}
-	refusals := stack.Refusals(project, cfg, settings, host)
-	if len(refusals) > 0 {
-		fmt.Fprintf(out, "CAN'T TELL: %s can't be rehearsed safely.\n", project.Name)
-		for _, r := range refusals {
-			if r.Service != "" {
-				fmt.Fprintf(out, "  %s: %s\n", r.Service, r.Reason)
-			} else {
-				fmt.Fprintf(out, "  %s\n", r.Reason)
+	if refusals := stack.Refusals(project, cfg, settings, host); len(refusals) > 0 {
+		r.Reasons = append(r.Reasons, project.Name+" can't be rehearsed safely")
+		for _, x := range refusals {
+			if x.Service != "" {
+				x.Reason = x.Service + ": " + x.Reason
 			}
+			r.Reasons = append(r.Reasons, x.Reason)
 		}
-		fmt.Fprintln(out, "  Your live stack was not changed.")
-		return exitCantTell, nil
+		return redactor, nil
 	}
 	changes, err := stack.Changes(ctx, d, project, cfg)
 	if err != nil {
-		return 0, err
+		return redactor, err
 	}
-	if code := report(out, project, cfg, changes); code == exitSafe {
-		return code, nil
-	}
+	r.found(changes, settings, cfg.UnsetVars)
 	if !slices.ContainsFunc(changes, stack.Change.Changed) {
-		return exitCantTell, nil
+		if slices.ContainsFunc(changes, func(c stack.Change) bool { return c.BuiltLocally }) {
+			r.Reasons = append(r.Reasons, "no other updates, but services built on this machine can't be checked for one")
+		} else {
+			r.Result = resultNoUpdate
+		}
+		return redactor, nil
 	}
 	outcome, err := rehearsal.Run(ctx, d, rehearsal.Input{
-		Project: project, Config: cfg, Settings: settings, Changes: changes,
-		Step: func(done string) { fmt.Fprintf(out, "  ✓ %s\n", done) },
+		Project: project, Config: cfg, Settings: settings, Changes: changes, Redactor: redactor, Step: r.step,
 	})
-	if err != nil {
-		return 0, err
-	}
-	return conclude(out, outcome), nil
+	r.rehearsed(outcome)
+	return redactor, err
 }
 
-func conclude(out io.Writer, o rehearsal.Outcome) int {
-	code, title := exitCantTell, "CAN'T TELL"
-	switch o.Verdict {
-	case rehearsal.Safe:
-		code, title = exitSafe, "SAFE: the update worked on a copy of your data."
-	case rehearsal.Failed:
-		code, title = exitFailed, "FAILED: the update doesn't work on a copy of your data."
+// flagsFirst moves flags to the front, where the flag package looks for them.
+// None of them takes a value.
+func flagsFirst(args []string) []string {
+	args = slices.Clone(args)
+	slices.SortStableFunc(args, func(a, b string) int {
+		return cmp.Compare(btoi(!strings.HasPrefix(a, "-")), btoi(!strings.HasPrefix(b, "-")))
+	})
+	return args
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
 	}
-	fmt.Fprintf(out, "\n%s\n", title)
-	for _, r := range o.Reasons {
-		fmt.Fprintf(out, "  %s\n", r)
-	}
-	fmt.Fprintln(out, "  Not tested:")
-	for _, n := range o.NotTested {
-		fmt.Fprintf(out, "    - %s\n", n)
-	}
-	fmt.Fprintln(out, "  Your live stack was not changed.")
-	return code
+	return 0
 }
 
 func sweep(ctx context.Context, d docker.Runner, out io.Writer) int {
@@ -168,40 +182,6 @@ func sweep(ctx context.Context, d docker.Runner, out io.Writer) int {
 		return exitCantTell
 	}
 	return exitSafe
-}
-
-func report(out io.Writer, p *stack.Project, cfg *stack.Config, changes []stack.Change) int {
-	noun := "services"
-	if len(changes) == 1 {
-		noun = "service"
-	}
-	fmt.Fprintf(out, "%s (%d %s)\n", p.Name, len(changes), noun)
-
-	updates, built := false, false
-	w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
-	for _, c := range changes {
-		updates = updates || c.Changed()
-		built = built || c.BuiltLocally
-		fmt.Fprintf(w, "  %s\t%s\t%s\n", c.Service, imageName(c), describe(c))
-	}
-	w.Flush()
-
-	if len(cfg.UnsetVars) > 0 {
-		fmt.Fprintf(out, "\nNote: the Compose file uses variables that aren't set here: %s\n", strings.Join(cfg.UnsetVars, ", "))
-	}
-	fmt.Fprintln(out)
-
-	switch {
-	case updates:
-		return exitCantTell // the caller goes on to rehearse it
-	case built:
-		fmt.Fprintln(out, "CAN'T TELL: no other updates, but services built on this machine can't be checked for one.")
-	default:
-		fmt.Fprintln(out, "Nothing to update.")
-		return exitSafe
-	}
-	fmt.Fprintln(out, "  Your live stack was not changed.")
-	return exitCantTell
 }
 
 func imageName(c stack.Change) string {

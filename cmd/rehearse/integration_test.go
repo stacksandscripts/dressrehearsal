@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -34,7 +35,44 @@ func TestMain(m *testing.M) {
 	if os.Getenv("REHEARSE_TEST_MAIN") != "" {
 		main()
 	}
-	os.Exit(m.Run())
+	os.Exit(testWithState(m))
+}
+
+// testWithState keeps the logs that the tests save out of the home folder.
+func testWithState(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "rehearse-state")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	os.Setenv("XDG_STATE_HOME", dir)
+	return m.Run()
+}
+
+// savedLogs returns the logs that an output points to.
+func savedLogs(t *testing.T, out string) string {
+	t.Helper()
+	_, dir, ok := strings.Cut(out, "Logs from the copy: ")
+	if !ok {
+		return ""
+	}
+	dir, _, _ = strings.Cut(dir, "\n")
+	files, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no logs in %s (%v)", dir, err)
+	}
+	var all strings.Builder
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(f); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("others can read %s: %v", f, info.Mode())
+		}
+		all.Write(data)
+	}
+	return all.String()
 }
 
 const project = "dressrehearsal-test"
@@ -124,6 +162,9 @@ func rehearse(t *testing.T, arg string) (int, string) {
 	if strings.Contains(out.String(), "hunter2") {
 		t.Errorf("a secret was printed:\n%s", out.String())
 	}
+	if logs := savedLogs(t, out.String()); strings.Contains(logs, "hunter2") {
+		t.Errorf("a secret was saved:\n%s", logs)
+	}
 	return code, out.String()
 }
 
@@ -144,7 +185,7 @@ const (
 	// It is healthy while /tmp/ok exists.
 	works  = "touch /tmp/ok; exec sleep 300\n"
 	crash  = "exit 3\n"
-	unwell = "exec sleep 300\n"
+	unwell = "echo password $PASSWORD; echo mistake >&2; exec sleep 300\n"
 
 	health = `{test: ["CMD", "test", "-e", "/tmp/ok"], interval: 1s, retries: 2}`
 )
@@ -184,6 +225,20 @@ volumes: {data: {}}
 		1800 * time.Millisecond, 4 * time.Second, 7 * time.Second, 12 * time.Second} {
 		interrupt(t, syscall.SIGINT, delay)
 		interrupt(t, syscall.SIGKILL, delay)
+	}
+
+	var jsonOut, progress bytes.Buffer
+	code := run(t.Context(), docker.CLI{}, []string{project, "--json"}, &jsonOut, &progress)
+	var got report
+	if err := json.Unmarshal(jsonOut.Bytes(), &got); err != nil {
+		t.Fatalf("%v\n%s", err, &jsonOut)
+	}
+	if code != exitSafe || got.Result != resultSafe || got.Stack != project || len(got.Services) != 1 ||
+		!got.Services[0].ImageChanged || len(got.Copied) != 1 || got.Logs != "" || strings.Contains(jsonOut.String(), "hunter2") {
+		t.Errorf("exit code %d\n%s", code, &jsonOut)
+	}
+	if !strings.Contains(progress.String(), "✓ cleaned up") {
+		t.Errorf("no progress: %s", &progress)
 	}
 
 	publish(t, ref+":2", "alpine:3", "# three\n"+works)
@@ -231,6 +286,7 @@ services:
     init: true
     stop_grace_period: 1s
     restart: always
+    environment: {PASSWORD: "hunter2$$x"}
     healthcheck: %s
 `, ref, tag, health))
 	}
@@ -241,7 +297,16 @@ services:
 
 	publish(t, ref+":2", "alpine:3", unwell)
 	compose("2", health)
-	expect(t, project, exitFailed, "FAILED", "app fails its health check")
+	code, out := rehearse(t, project)
+	logs := savedLogs(t, out)
+	if code != exitFailed || !strings.Contains(out, "app fails its health check") {
+		t.Errorf("exit code %d\n%s", code, out)
+	}
+	for _, want := range []string{"password [hidden]", "mistake", "Last health check: exit code 1"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("the logs lack %q:\n%s", want, logs)
+		}
+	}
 
 	publish(t, ref+":3", "alpine:3", crash)
 	compose("3", health)

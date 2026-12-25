@@ -30,20 +30,27 @@ An app that keeps its data in a managed database, such as Amazon RDS, gets "can'
 ```
 $ rehearse nextcloud
 
-Rehearsing nextcloud (3 services, 4.2 GB to copy)
+nextcloud (3 services)
   app    nextcloud:31    sha256:1f0c… -> sha256:9ab2…
   db     postgres:16     unchanged
   cache  redis:7         unchanged, starts empty (rehearse.yml)
 
-  ✓ copied data              1m 12s
-  ✓ copy is cut off from the network
-  ✓ current version works on the copy
-  ✓ update applied to the copy
-  ✗ app: health check failing after 3m
+  ✓ the images are ready (41s)
+  ✓ the copy is cut off from the network (9s)
+  ✓ copied data, 4.2 GB (1m12s)
+  ✓ the current version works on the copy (1m38s)
+  ✗ the update works on the copy (3m24s)
+  ✓ cleaned up (3s)
 
 FAILED: this update would probably break nextcloud.
+  app fails its health check
+  Data copied: 4.2 GB, from 14:02:10 to 14:03:22
+  Not tested:
+    - the data of cache, which started empty
+    - anything that needs the internet or a feature the checks don't use
+  Logs from the copy: /home/me/.local/state/dressrehearsal/7f3a09c1d2e4
+    Known secrets are hidden, but read them before you share them.
   Your live stack was not changed.
-  Logs from the copy: ~/.local/state/dressrehearsal/7f3a/app.log
 ```
 
 `<stack>` is a Compose project name as shown by `docker compose ls`, or a path to a Compose file whose project is running.
@@ -52,7 +59,7 @@ FAILED: this update would probably break nextcloud.
 |---|---|
 | `rehearse <stack>` | Rehearses. In a terminal, a "safe" result offers to apply, defaulting to no. |
 | `rehearse <stack> --apply` | Rehearses, then applies only if the result is "safe". |
-| `rehearse <stack> --json` | Prints the report as JSON. |
+| `rehearse <stack> --json` | Prints the report as JSON, and progress on standard error. |
 | `rehearse --cleanup` | Removes anything left by an interrupted run. |
 
 | Exit code | Meaning |
@@ -63,6 +70,8 @@ FAILED: this update would probably break nextcloud.
 | 3 | Rehearsal was safe, but applying it to the live stack failed |
 
 `--cleanup` is a flag so that a stack can have any name.
+
+The JSON report has a `version`, a `result` (`safe`, `failed`, `cant_tell` or `nothing_to_update`), the `exit_code`, and lists of `reasons`, `not_tested`, `services`, `notes` and `copied`. Within a version, fields are only added.
 
 ## What counts as "the update"
 
@@ -250,7 +259,9 @@ A second label records which process owns the run, so clean-up never removes a r
 
 - The resolved Compose configuration contains passwords. It stays in memory and is passed to Compose through standard input, never written to disk.
 - Reports never include environment values or log lines.
-- Logs from the copy are saved only when the result isn't "safe", readable only by the user, with known secret values blanked out. An app can still log a secret the tool doesn't know about, so the report warns before anyone shares them.
+- Logs from the copy are saved only when the result isn't "safe", readable only by the user, with known secret values blanked out. An app can still log a secret the tool doesn't know about, so the report warns before anyone shares them. The last 5,000 lines of each container are kept, for the 10 most recent runs.
+- Known secrets are: settings and command arguments with a name such as `PASSWORD`, `TOKEN` or `KEY`; passwords inside addresses; long random-looking values; the contents of Compose secrets; and the like in Compose configs. Their URL, JSON and Base64 forms count too. Values under 3 characters are left, because blanking those out would ruin the log.
+- The same cleaning runs over the report as a safety net, for values of 8 characters or more. A shorter one could be an ordinary word, such as a service's name.
 
 ## Working with updaters
 

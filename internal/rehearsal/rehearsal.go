@@ -11,7 +11,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
 	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
@@ -32,6 +31,10 @@ type Outcome struct {
 	Verdict   Verdict
 	Reasons   []string
 	NotTested []string // what the verdict doesn't cover
+	Bytes     int64    // size of the copied data
+	Copied    []sandbox.Taken
+	Logs      string // folder with the copy's logs, if they were saved
+	LogsError string // why they couldn't be saved
 }
 
 // Input is what to rehearse.
@@ -40,13 +43,15 @@ type Input struct {
 	Config   *stack.Config
 	Settings *stack.Settings
 	Changes  []stack.Change
-	Step     func(done string) // called after each step, to show progress
+	Redactor *stack.Redactor
+	Step     func(what string, ok bool) // called after each step, to show progress
 }
 
 type rehearsal struct {
 	d        docker.Runner
 	run      *sandbox.Run
 	settings *stack.Settings
+	redactor *stack.Redactor
 	services []*service
 	world    *world
 	copies   *sandbox.Copies
@@ -64,14 +69,21 @@ func Run(ctx context.Context, d docker.Runner, in Input) (out Outcome, err error
 	if err != nil {
 		return out, err
 	}
+	r := &rehearsal{d: d, run: run, settings: in.Settings, redactor: in.Redactor, volumes: map[string]bool{}, binds: map[string]bool{}}
 	defer func() {
+		// The containers are about to go, and their logs with them.
+		if ctx.Err() == nil && (err != nil || out.Verdict != Safe) {
+			var logErr error
+			if out.Logs, logErr = r.saveLogs(ctx); logErr != nil {
+				out.LogsError = logErr.Error()
+			}
+		}
 		if closeErr := run.Close(ctx); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		} else if err == nil {
-			in.Step("cleaned up")
+			in.Step("cleaned up", true)
 		}
 	}()
-	r := &rehearsal{d: d, run: run, settings: in.Settings, volumes: map[string]bool{}, binds: map[string]bool{}}
 	return r.rehearse(ctx, in)
 }
 
@@ -93,10 +105,11 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	if err := r.images(ctx); err != nil {
 		return out, err
 	}
-	in.Step("the images are ready")
+	in.Step("the images are ready", true)
 	if err := r.prepare(ctx, in); err != nil {
 		return out, err
 	}
+	out.Bytes, out.Copied = r.copies.Bytes, r.copies.Taken
 
 	before, err := r.world.compose(r.services, false)
 	if err != nil {
@@ -115,6 +128,7 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 		return out, err
 	}
 	if len(problems) > 0 {
+		in.Step("the current version works on the copy", false)
 		out.Reasons = append([]string{"the current version didn't work on the copy either, so this says nothing about the update"}, texts(problems)...)
 		return out, nil
 	}
@@ -122,7 +136,7 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	if err != nil {
 		return out, err
 	}
-	in.Step("the current version works on the copy")
+	in.Step("the current version works on the copy", true)
 
 	if err := r.create(ctx, after, true); err != nil {
 		return out, err
@@ -131,6 +145,7 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 		return out, err
 	}
 	if len(problems) > 0 {
+		in.Step("the update works on the copy", false)
 		if slices.ContainsFunc(problems, func(p problem) bool { return p.broken }) {
 			out.Verdict = Failed
 		}
@@ -145,7 +160,7 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	if err != nil {
 		return out, err
 	}
-	in.Step("the update started on the copy")
+	in.Step("the update started on the copy", true)
 
 	out.Reasons = append(uncovered, lost(had, have)...)
 	if len(out.Reasons) == 0 {
@@ -228,13 +243,12 @@ func (r *rehearsal) prepare(ctx context.Context, in Input) error {
 	if w.networks, err = r.run.Networks(ctx, networkNames(r.services, in.Config)); err != nil {
 		return err
 	}
-	in.Step("the copy is cut off from the network")
+	in.Step("the copy is cut off from the network", true)
 
-	started := time.Now()
 	if r.copies, err = r.run.Copy(ctx, sandbox.CopyInput{Sources: st.copy, Containers: live(in.Project), Ignore: st.ignore}); err != nil {
 		return err
 	}
-	in.Step(fmt.Sprintf("copied data (%s in %s)", sandbox.Size(r.copies.Bytes), time.Since(started).Round(time.Second)))
+	in.Step(fmt.Sprintf("copied data, %s", sandbox.Size(r.copies.Bytes)), true)
 
 	for src, c := range r.copies.Where {
 		w.places[src] = place{volume: c.Volume, subpath: c.Subpath, skip: c.Skipped}

@@ -22,13 +22,21 @@ const (
 // container is what Docker says about one container of the copy.
 type container struct {
 	ID           string `json:"Id"`
+	Name         string
 	RestartCount int
 	State        struct {
 		Status    string
 		ExitCode  int
 		OOMKilled bool
 		StartedAt string
-		Health    *struct{ Status string }
+		Error     string
+		Health    *struct {
+			Status string
+			Log    []struct {
+				ExitCode int
+				Output   string
+			}
+		}
 	}
 	Config struct {
 		Image  string

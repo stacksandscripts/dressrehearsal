@@ -4,7 +4,7 @@ Try the update before it goes live.
 
 `rehearse <stack>` will test a Docker Compose update on a copy of the stack and its data before the live stack is touched. It is for anyone running Docker Compose on a single Linux server, at home or in the cloud.
 
-**Early development.** It copies the stack's files, SQLite databases and Postgres databases into a place that is cut off from the network, runs the current version there, then the update, and says whether that worked. Saving the copy's logs, a JSON report and applying the update come next. [The design](docs/design.md) explains where it is going.
+**Early development.** It copies the stack's files, SQLite databases and Postgres databases into a place that is cut off from the network, runs the current version there, then the update, and says whether that worked. Applying the update comes next. [The design](docs/design.md) explains where it is going.
 
 ## Try it
 
@@ -22,6 +22,8 @@ CGO_ENABLED=0 go build ./cmd/rehearse
 | 0 | Safe, nothing to update, or `--cleanup` succeeded |
 | 1 | Failed: the current version worked on the copy, and the update didn't |
 | 2 | Can't tell, and why |
+
+If the result isn't "safe", the copy's logs are saved in `~/.local/state/dressrehearsal`. Known secrets are blanked out, but read them before you share them. `--json` prints the report as JSON.
 
 An updated service needs a health check for a "safe" result. If it has none, add a web check in `rehearse.yml`, beside the Compose file:
 
