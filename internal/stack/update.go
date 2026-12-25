@@ -128,7 +128,7 @@ type image struct {
 func inspectImage(ctx context.Context, d docker.Runner, ref string) (image, error) {
 	out, stderr, err := d.Run(ctx, "image", "inspect", ref)
 	if err != nil {
-		return image{}, withReason("couldn't read the image "+ref, err, stderr)
+		return image{}, docker.Error("couldn't read the image "+ref, err, stderr)
 	}
 	var images []image
 	if json.Unmarshal(out, &images) != nil || len(images) != 1 {
@@ -147,7 +147,7 @@ func remoteDigest(ctx context.Context, d docker.Runner, ref string) (string, err
 		if strings.Contains(string(stderr), "not a docker command") || strings.Contains(string(stderr), "unknown flag: --format") {
 			return "", errors.New("checking for new versions needs a current Docker buildx plugin (package docker-buildx-plugin)")
 		}
-		return "", withReason("couldn't look up "+ref, err, stderr)
+		return "", docker.Error("couldn't look up "+ref, err, stderr)
 	}
 	digest := strings.TrimSpace(string(out))
 	if !strings.HasPrefix(digest, "sha256:") {

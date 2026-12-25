@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,10 @@ func (f fake) Run(_ context.Context, args ...string) ([]byte, []byte, error) {
 		}
 	}
 	return nil, nil, errors.New("unexpected command: " + line)
+}
+
+func (f fake) RunInput(ctx context.Context, _ io.Reader, args ...string) ([]byte, []byte, error) {
+	return f.Run(ctx, args...)
 }
 
 func service(t *testing.T, settings string) map[string]json.RawMessage {

@@ -121,7 +121,7 @@ func Find(ctx context.Context, d docker.Runner, arg string) (*Project, error) {
 func inspectAll(ctx context.Context, d docker.Runner, filter string) ([]inspected, error) {
 	out, stderr, err := d.Run(ctx, "ps", "--all", "--quiet", "--no-trunc", "--filter", filter)
 	if err != nil {
-		return nil, withReason("couldn't list containers", err, stderr)
+		return nil, docker.Error("couldn't list containers", err, stderr)
 	}
 	ids := strings.Fields(string(out))
 	if len(ids) == 0 {
@@ -129,7 +129,7 @@ func inspectAll(ctx context.Context, d docker.Runner, filter string) ([]inspecte
 	}
 	out, stderr, err = d.Run(ctx, append([]string{"container", "inspect"}, ids...)...)
 	if err != nil {
-		return nil, withReason("couldn't read the containers", err, stderr)
+		return nil, docker.Error("couldn't read the containers", err, stderr)
 	}
 	var all []inspected
 	if err := json.Unmarshal(out, &all); err != nil {
@@ -179,11 +179,4 @@ func splitList(s string) []string {
 		return nil
 	}
 	return strings.Split(s, ",")
-}
-
-func withReason(what string, err error, stderr []byte) error {
-	if errors.Is(err, docker.ErrNotInstalled) || len(stderr) == 0 {
-		return fmt.Errorf("%s: %w", what, err)
-	}
-	return fmt.Errorf("%s: %s", what, docker.Reason(stderr))
 }
