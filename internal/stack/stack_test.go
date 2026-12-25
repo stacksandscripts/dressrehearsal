@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fake answers docker commands from a list of prefixes; the first match wins.
@@ -95,7 +96,7 @@ func TestRefuseService(t *testing.T) {
 		"hooks that run in a copy": {`{"post_start":[{"command":["x"],"privileged":true}]}`, "post_start"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := strings.Join(refuseService(service(t, tc.settings), host), "; ")
+			got := strings.Join(refuseService(service(t, tc.settings), host, false), "; ")
 			if tc.want == "" && got != "" {
 				t.Errorf("refused: %s", got)
 			}
@@ -115,7 +116,7 @@ func TestRefusalsAcrossTheStack(t *testing.T) {
 			"debug": service(t, `{"image":"a","privileged":true,"profiles":["debug"]}`),
 		},
 	}
-	got := Refusals(p, cfg, &Host{Socket: "/run/docker.sock", DataDir: "/var/lib/docker"})
+	got := Refusals(p, cfg, &Settings{}, &Host{Socket: "/run/docker.sock", DataDir: "/var/lib/docker"})
 	if len(got) != 2 || !strings.Contains(got[0].Reason, "models") || got[1].Service != "gone" {
 		t.Errorf("got %+v", got)
 	}
@@ -212,5 +213,55 @@ func TestChanges(t *testing.T) {
 	}
 	if _, err = one(`{"image":"gone:1"}`, app); err == nil || !strings.Contains(err.Error(), "denied") {
 		t.Errorf("registry failure must be an error, got %v", err)
+	}
+}
+
+func TestWithoutDevices(t *testing.T) {
+	svc := service(t, `{"devices":[{"source":"/dev/dri"}],"deploy":{"resources":{"reservations":{"devices":[{"count":1}]}}}}`)
+	if got := refuseService(svc, &Host{}, true); len(got) != 0 {
+		t.Errorf("refused: %v", got)
+	}
+}
+
+func TestSettings(t *testing.T) {
+	cfg := &Config{Services: map[string]map[string]json.RawMessage{"app": nil, "cache": nil}}
+	load := func(text string) (*Settings, error) {
+		dir := t.TempDir()
+		if text != "" {
+			if err := os.WriteFile(filepath.Join(dir, SettingsFile), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return LoadSettings(&Project{Files: []string{filepath.Join(dir, "compose.yml")}}, cfg)
+	}
+	s, err := load("")
+	if err != nil || s.Timeout != defaultTimeout {
+		t.Errorf("no file: %+v, %v", s, err)
+	}
+	s, err = load(`
+start_empty: [cache]
+read_only: [/srv/photos/]
+ignore_changes: [app:/data/logs]
+without_devices: [app]
+checks: {app: {http: "http://app:8080/login", contains: "Sign in"}}
+timeout: 90s
+`)
+	if err != nil || s.Timeout != 90*time.Second || s.ReadOnly[0] != "/srv/photos" || s.Checks["app"].Status != 200 {
+		t.Errorf("full file: %+v, %v", s, err)
+	}
+	for text, want := range map[string]string{
+		"start_emtpy: [cache]":              "start_emtpy",
+		"start_empty: [redis]":              "redis",
+		"without_devices: [redis]":          "redis",
+		"read_only: [photos]":               "full path",
+		"ignore_changes: [/logs]":           "service:/path",
+		"checks: {app: {status: 200}}":      "http address",
+		"checks: {web: {http: http://web}}": "web",
+		"timeout: -1s":                      "negative",
+		"timeout: soon":                     "soon",
+	} {
+		if _, err := load(text); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want something about %q", text, err, want)
+		}
 	}
 }

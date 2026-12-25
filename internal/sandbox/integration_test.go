@@ -162,13 +162,7 @@ func liveVolume(t *testing.T, name string) Source {
 	return Source{Volume: name}
 }
 
-func using(sources ...Source) []Container {
-	var c Container
-	for _, s := range sources {
-		c.Mounts = append(c.Mounts, Mount{Source: s, Destination: "/data"})
-	}
-	return []Container{c}
-}
+func using(sources ...Source) CopyInput { return CopyInput{Sources: sources} }
 
 func TestCopyData(t *testing.T) {
 	busy := liveVolume(t, "dr-test-busy")
@@ -347,7 +341,7 @@ func TestCopyPostgres(t *testing.T) {
 			live := Container{ID: id, Image: image, Running: true, PostgresUser: tc.user, PostgresPassword: password,
 				Mounts: []Mount{{Source: s, Destination: "/var/lib/postgresql/data"}}}
 			r := start(t)
-			got, err := r.Copy(t.Context(), []Container{live})
+			got, err := r.Copy(t.Context(), CopyInput{Sources: []Source{s}, Containers: []Container{live}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -381,7 +375,7 @@ func TestCopyPostgres(t *testing.T) {
 
 			if password != "" {
 				live.PostgresPassword = "wrong-hunter2"
-				_, err := start(t).Copy(t.Context(), []Container{live})
+				_, err := start(t).Copy(t.Context(), CopyInput{Sources: []Source{s}, Containers: []Container{live}})
 				if err == nil || strings.Contains(err.Error(), "hunter2") {
 					t.Errorf("wrong password: %v", err)
 				}

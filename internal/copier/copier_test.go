@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,12 +54,12 @@ func TestCopyKeepsEverything(t *testing.T) {
 	must(t, os.Chtimes(at("dir/deep/run"), old, old))
 	must(t, os.Chtimes(at("dir"), old, old))
 
-	r, err := Scan(src, dst)
+	r, err := Scan(src, dst, Options{})
 	must(t, err)
 	if r.Files != 2 || r.Bytes != 10 || len(r.Problems) != 0 || len(r.Skipped) != 1 || r.DiskFree <= 0 {
 		t.Errorf("scan: %+v", r)
 	}
-	must(t, Copy(src, dst))
+	must(t, Copy(src, dst, Options{}))
 
 	for _, name := range []string{".", "dir", "dir/deep", "dir/deep/run", "dir/same", "locked"} {
 		a, err := os.Lstat(at(name))
@@ -98,7 +99,7 @@ func TestUnchanged(t *testing.T) {
 	} {
 		src := t.TempDir()
 		must(t, os.WriteFile(filepath.Join(src, "f"), []byte("first"), 0o600))
-		files, err := walk(filepath.Join(src, "f"))
+		files, err := walk(filepath.Join(src, "f"), Options{})
 		must(t, err)
 		must(t, unchanged(filepath.Join(src, "f"), files))
 		time.Sleep(20 * time.Millisecond) // longer than the clock files are stamped with
@@ -117,7 +118,7 @@ func TestSQLiteIncludesRecentWrites(t *testing.T) {
 	if !exists(filepath.Join(src, "a?b #1%.db-wal")) {
 		t.Fatal("the test needs a -wal file")
 	}
-	must(t, Copy(src, dst))
+	must(t, Copy(src, dst, Options{}))
 	names, err := os.ReadDir(dst)
 	must(t, err)
 	if len(names) != 1 {
@@ -222,7 +223,7 @@ func TestSQLiteDamaged(t *testing.T) {
 	_, err = f.WriteAt(make([]byte, 6000), 9000)
 	must(t, err)
 	must(t, f.Close())
-	if err := Copy(src, dst); err == nil || !strings.Contains(err.Error(), "app.db") {
+	if err := Copy(src, dst, Options{}); err == nil || !strings.Contains(err.Error(), "app.db") {
 		t.Errorf("accepted a damaged database: %v", err)
 	}
 }
@@ -230,14 +231,45 @@ func TestSQLiteDamaged(t *testing.T) {
 func TestScanFindsDatabases(t *testing.T) {
 	src := t.TempDir()
 	database(t, filepath.Join(src, "app.db"), "delete")
-	r, err := Scan(src, src)
+	r, err := Scan(src, src, Options{})
 	must(t, err)
 	if len(r.Databases) != 1 || r.Databases[0] != "app.db" || len(r.Problems) != 0 {
 		t.Errorf("got %+v", r)
 	}
-	r, err = Scan(filepath.Join(src, "app.db"), src)
+	r, err = Scan(filepath.Join(src, "app.db"), src, Options{})
 	must(t, err)
 	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0], "single file") {
 		t.Errorf("a database mounted by itself: %+v", r)
+	}
+}
+
+func TestIgnoredFilesMayChange(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	must(t, os.Mkdir(filepath.Join(src, "logs"), 0o755))
+	must(t, os.WriteFile(filepath.Join(src, "data"), []byte("x"), 0o600))
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				name := filepath.Join(src, "logs", strconv.Itoa(i%50))
+				os.WriteFile(name, []byte(strconv.Itoa(i)), 0o600)
+				os.Remove(filepath.Join(src, "logs", strconv.Itoa((i+25)%50)))
+			}
+		}
+	})
+	defer func() { close(stop); wg.Wait() }()
+	for i := range 20 {
+		to := filepath.Join(dst, strconv.Itoa(i))
+		must(t, os.Mkdir(to, 0o755))
+		_, err := Scan(src, to, Options{Ignore: []string{"logs"}})
+		must(t, err)
+		must(t, Copy(src, to, Options{Ignore: []string{"logs"}}))
+	}
+	if (Options{Ignore: []string{"log"}}).ignored("logs/a") {
+		t.Error("a name that only starts the same was ignored")
 	}
 }

@@ -4,7 +4,7 @@ Try the update before it goes live.
 
 `rehearse <stack>` will test a Docker Compose update on a copy of the stack and its data before the live stack is touched. It is for anyone running Docker Compose on a single Linux server, at home or in the cloud.
 
-**Early development.** So far it finds the update, says whether the stack can be rehearsed, and copies its files, SQLite databases and Postgres databases into a place that is cut off from the network. Starting the copy and trying the update on it comes next. It does not run the rehearsal yet. [The design](docs/design.md) explains where it is going.
+**Early development.** It copies the stack's files, SQLite databases and Postgres databases into a place that is cut off from the network, runs the current version there, then the update, and says whether that worked. Saving the copy's logs, a JSON report and applying the update come next. [The design](docs/design.md) explains where it is going.
 
 ## Try it
 
@@ -19,8 +19,20 @@ CGO_ENABLED=0 go build ./cmd/rehearse
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Nothing to update, or `--cleanup` succeeded |
-| 2 | Can't tell. Until rehearsals work, this includes every stack that has an update. |
+| 0 | Safe, nothing to update, or `--cleanup` succeeded |
+| 1 | Failed: the current version worked on the copy, and the update didn't |
+| 2 | Can't tell, and why |
+
+An updated service needs a health check for a "safe" result. If it has none, add a web check in `rehearse.yml`, beside the Compose file:
+
+```yaml
+checks:
+  app:
+    http: http://app:8080/login
+    contains: "Sign in"
+```
+
+[The design](docs/design.md#rehearseyml) lists what else can go in that file.
 
 ## Tests
 

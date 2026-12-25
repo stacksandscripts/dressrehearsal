@@ -4,16 +4,20 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
+	"github.com/stacksandscripts/dressrehearsal/internal/rehearsal"
 	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
 )
 
@@ -26,6 +30,7 @@ func TestMain(m *testing.M) {
 	if code, handled := sandbox.Internal(os.Args[1:], os.Stdin, os.Stdout); handled {
 		os.Exit(code)
 	}
+	rehearsal.HoldFor = 3 * time.Second
 	if os.Getenv("REHEARSE_TEST_MAIN") != "" {
 		main()
 	}
@@ -45,18 +50,42 @@ func dockerCmd(t *testing.T, args ...string) string {
 	return strings.TrimSpace(stdout.String())
 }
 
-// publish pushes a tiny image whose content is version, then forgets the tag.
-func publish(t *testing.T, ref, version string) {
+// publish pushes a small image that runs script, then forgets the tag.
+func publish(t *testing.T, ref, base, script string) {
 	t.Helper()
 	dir := t.TempDir()
-	write(t, filepath.Join(dir, "version"), version)
-	write(t, filepath.Join(dir, "Dockerfile"), "FROM alpine:3\nCOPY version /version\nCMD [\"sleep\", \"300\"]\n")
+	write(t, filepath.Join(dir, "app.sh"), script)
+	write(t, filepath.Join(dir, "Dockerfile"), "FROM "+base+"\nCOPY app.sh /app.sh\nENTRYPOINT []\nCMD [\"sh\", \"/app.sh\"]\n")
 	const tmp = "dressrehearsal-test-build"
 	dockerCmd(t, "build", "--quiet", "--tag", tmp, dir)
 	dockerCmd(t, "tag", tmp, ref+"-push")
 	dockerCmd(t, "push", "--quiet", ref+"-push")
 	dockerCmd(t, "buildx", "imagetools", "create", "--tag", ref, ref+"-push")
 	dockerCmd(t, "rmi", tmp, ref+"-push")
+}
+
+// registry starts a throwaway registry and returns the name of an image in it.
+func registry(t *testing.T) string {
+	t.Helper()
+	id := dockerCmd(t, "run", "--detach", "--rm", "--publish", "127.0.0.1::5000", "registry:2")
+	t.Cleanup(func() { dockerCmd(t, "rm", "--force", "--volumes", id) })
+	port := dockerCmd(t, "port", id, "5000/tcp")
+	ref := "localhost" + port[strings.LastIndex(port, ":"):] + "/app"
+	t.Cleanup(func() {
+		if left := strings.Fields(dockerCmd(t, "images", "--quiet", ref)); len(left) > 0 {
+			dockerCmd(t, append([]string{"rmi", "--force"}, left...)...)
+		}
+	})
+	return ref
+}
+
+// up starts the live stack, and has it removed when the test ends.
+func up(t *testing.T, file string) {
+	t.Helper()
+	t.Cleanup(func() {
+		dockerCmd(t, "compose", "-p", project, "down", "--volumes", "--timeout", "0")
+	})
+	dockerCmd(t, "compose", "-p", project, "-f", file, "up", "--detach", "--quiet-pull", "--wait")
 }
 
 func write(t *testing.T, path, text string) {
@@ -76,7 +105,10 @@ func fingerprint(t *testing.T) string {
 		{"network", "ls", "--no-trunc", "--quiet"},
 		{"volume", "ls", "--quiet"},
 	} {
-		fmt.Fprintln(&b, dockerCmd(t, args...))
+		// Docker doesn't list things in a fixed order.
+		lines := strings.Split(dockerCmd(t, args...), "\n")
+		slices.Sort(lines)
+		fmt.Fprintln(&b, strings.Join(lines, "\n"))
 	}
 	return b.String()
 }
@@ -108,53 +140,55 @@ func expect(t *testing.T, arg string, wantCode int, want ...string) {
 	}
 }
 
-func TestAgainstRealStack(t *testing.T) {
-	registry := dockerCmd(t, "run", "--detach", "--rm", "--publish", "127.0.0.1::5000", "registry:2")
-	t.Cleanup(func() { dockerCmd(t, "rm", "--force", "--volumes", registry) })
-	port := dockerCmd(t, "port", registry, "5000/tcp")
-	ref := "localhost" + port[strings.LastIndex(port, ":"):] + "/app"
+const (
+	// It is healthy while /tmp/ok exists.
+	works  = "touch /tmp/ok; exec sleep 300\n"
+	crash  = "exit 3\n"
+	unwell = "exec sleep 300\n"
 
-	file := filepath.Join(t.TempDir(), "compose.yml")
+	health = `{test: ["CMD", "test", "-e", "/tmp/ok"], interval: 1s, retries: 2}`
+)
+
+func TestAgainstRealStack(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "compose.yml")
 	compose := func(tag, extra string) {
 		write(t, file, fmt.Sprintf(`
 services:
   app:
     image: %s:%s
     init: true
-    environment: {PASSWORD: hunter2}
+    environment: {PASSWORD: "hunter2$$x"}
     volumes: ["data:/data"]
+    healthcheck: %s
 %s
 volumes: {data: {}}
-`, ref, tag, extra))
+`, ref, tag, health, extra))
 	}
-	up := func() { dockerCmd(t, "compose", "-p", project, "-f", file, "up", "--detach", "--quiet-pull") }
 
-	publish(t, ref+":1", "one")
+	publish(t, ref+":1", "alpine:3", works)
 	compose("1", "")
-	up()
-	t.Cleanup(func() {
-		dockerCmd(t, "compose", "-p", project, "down", "--volumes", "--rmi", "all", "--timeout", "0")
-	})
+	up(t, file)
 
 	expect(t, project, exitSafe, "unchanged", "Nothing to update")
 	expect(t, file, exitSafe, "Nothing to update")
 	expect(t, "no-such-stack", exitCantTell, "no running stack")
 
-	publish(t, ref+":1", "two")
-	expect(t, project, exitCantTell, "sha256:", " -> ", "there is an update",
-		"cut off from the network", "copied data", "cleaned up")
+	publish(t, ref+":1", "alpine:3", "# two\n"+works)
+	expect(t, project, exitSafe, "sha256:", " -> ", "cut off from the network", "copied data",
+		"the current version works on the copy", "cleaned up", "SAFE")
 
-	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, 900 * time.Millisecond, 1800 * time.Millisecond} {
+	// Killed at many points, including while the copy is running.
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, 900 * time.Millisecond,
+		1800 * time.Millisecond, 4 * time.Second, 7 * time.Second, 12 * time.Second} {
 		interrupt(t, syscall.SIGINT, delay)
 		interrupt(t, syscall.SIGKILL, delay)
 	}
 
-	publish(t, ref+":2", "three")
+	publish(t, ref+":2", "alpine:3", "# three\n"+works)
 	compose("2", "")
-	expect(t, project, exitCantTell, ref+":1 -> "+ref+":2")
-
-	compose("2", "    labels: {a: b}\n  extra:\n    image: "+ref+":2\n")
-	expect(t, project, exitCantTell, "new service")
+	expect(t, project, exitSafe, ref+":1 -> "+ref+":2")
 
 	compose("1", "    privileged: true\n")
 	expect(t, project, exitCantTell, "can't be rehearsed safely", "app: runs as privileged")
@@ -163,12 +197,220 @@ volumes: {data: {}}
 	dockerCmd(t, "compose", "-p", project, "exec", "app", "touch", "/data/dump.rdb")
 	compose("2", "")
 	expect(t, project, exitCantTell, "holds a Redis database")
+	write(t, filepath.Join(dir, "rehearse.yml"), "start_empty: [app]\n")
+	expect(t, project, exitSafe, "Not tested:", "the data of app, which started empty")
+	write(t, filepath.Join(dir, "rehearse.yml"), "start_emtpy: [app]\n")
+	expect(t, project, exitCantTell, "start_emtpy")
 
+	if err := os.Remove(filepath.Join(dir, "rehearse.yml")); err != nil {
+		t.Fatal(err)
+	}
 	compose("missing", "")
 	expect(t, project, exitCantTell, "couldn't look up")
 
 	write(t, file, "services: {app: {image: hunter2, nonsense: hunter2}}\n")
 	expect(t, project, exitCantTell, "Compose can't read")
+}
+
+func TestBadUpdates(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file, extra := filepath.Join(dir, "compose.yml"), filepath.Join(dir, "rehearse.yml")
+	// Closing the connection before reading the whole request would reset it.
+	const page = `cat > /answer <<'EOF'
+while read -r line && [ "${#line}" -gt 1 ]; do :; done
+printf "HTTP/1.0 $STATUS\r\n\r\nhunter2"
+EOF
+serve() { export STATUS="$1"; nc -lk -p 8080 -e sh /answer; }
+`
+	compose := func(tag, health string) {
+		write(t, file, fmt.Sprintf(`
+services:
+  app:
+    image: %s:%s
+    init: true
+    stop_grace_period: 1s
+    restart: always
+    healthcheck: %s
+`, ref, tag, health))
+	}
+	publish(t, ref+":1", "alpine:3", page+"touch /tmp/ok; serve '200 OK'\n")
+	compose("1", health)
+	up(t, file)
+	write(t, extra, "timeout: 20s\n")
+
+	publish(t, ref+":2", "alpine:3", unwell)
+	compose("2", health)
+	expect(t, project, exitFailed, "FAILED", "app fails its health check")
+
+	publish(t, ref+":3", "alpine:3", crash)
+	compose("3", health)
+	expect(t, project, exitFailed, "error code 3")
+
+	// Without a health check, starting proves nothing.
+	publish(t, ref+":4", "alpine:3", page+"serve '500 Oops'\n")
+	compose("4", "{disable: true}")
+	expect(t, project, exitCantTell, "app started, but it has no health check")
+
+	check := "timeout: 20s\nchecks: {app: {http: 'http://app:8080/', contains: '%s'}}\n"
+	write(t, extra, fmt.Sprintf(check, "nt"))
+	expect(t, project, exitFailed, "app fails its web check: answered with status 500, not 200")
+	publish(t, ref+":5", "alpine:3", page+"echo new; serve '200 OK'\n")
+	compose("5", "{disable: true}")
+	expect(t, project, exitSafe, "SAFE")
+
+	// The current version needs a way out, which the copy doesn't have.
+	write(t, extra, "timeout: 10s\n")
+	publish(t, ref+":6", "alpine:3", "ip route | grep -q default && touch /tmp/ok; exec sleep 300\n")
+	compose("6", health)
+	dockerCmd(t, "compose", "-p", project, "-f", file, "up", "--detach", "--quiet-pull", "--wait")
+	compose("5", health)
+	expect(t, project, exitCantTell, "current version didn't work on the copy either", "app fails its health check")
+}
+
+// TestCopyIsHarmless gives a stack every kind of link to the outside that the
+// copy has to lose, and an update that fails if it finds one.
+func TestCopyIsHarmless(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "compose.yml")
+	sock, err := net.Listen("unix", filepath.Join(dir, "live.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	for _, d := range []string{"files", "photos"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, d, "f"), "live")
+	}
+	write(t, filepath.Join(dir, "conf$x"), "conf")
+	write(t, filepath.Join(dir, "key"), "hunter2")
+	write(t, filepath.Join(dir, "rehearse.yml"), "timeout: 30s\nread_only: ["+dir+"/photos]\n")
+	outside := project + "-outside"
+	dockerCmd(t, "network", "create", outside)
+	dockerCmd(t, "volume", "create", outside)
+	t.Cleanup(func() {
+		dockerCmd(t, "network", "rm", outside)
+		dockerCmd(t, "volume", "rm", outside)
+	})
+	write(t, file, fmt.Sprintf(`
+services:
+  web:
+    image: %s:web
+    container_name: %s-web
+    init: true
+    ports: ["127.0.0.1::80"]
+    labels: {traefik.enable: "true"}
+    networks: [default, outside]
+    environment: {DOLLAR: "a$$b"}
+    secrets: [key]
+    volumes:
+      - ./files:/files
+      - ./photos:/photos
+      - ./conf$$x:/conf:ro
+      - ./live.sock:/live.sock
+      - external:/external
+      - /anonymous
+    healthcheck: %s
+    depends_on: {job: {condition: service_completed_successfully}}
+  job:
+    image: alpine:3
+    command: ["true"]
+  side:
+    image: alpine:3
+    init: true
+    command: ["sleep", "300"]
+    network_mode: service:web
+secrets: {key: {file: ./key}}
+networks: {outside: {external: true, name: %[4]s}}
+volumes: {external: {external: true, name: %[4]s}}
+`, ref, project, health, outside))
+	publish(t, ref+":web", "alpine:3", "echo live > /anonymous/f; echo live > /external/f\n"+works)
+	up(t, file)
+	publish(t, ref+":web", "alpine:3", `# Each check has its own error code, so that a failure says which one it was.
+[ ! -e /live.sock ] || exit 10
+[ "$(cat /conf)" = conf ] || exit 11
+[ "$(cat /anonymous/f)" = live ] || exit 12
+[ "$(cat /external/f)" = live ] || exit 13
+[ "$(cat /files/f)" = live ] || exit 14
+[ "$(cat /photos/f)" = live ] || exit 15
+[ "$DOLLAR" = 'a$b' ] || exit 16
+[ "$(cat /run/secrets/key)" = hunter2 ] || exit 17
+# Not nslookup, which fails if the machine has a search domain.
+getent hosts `+project+`-web || exit 18
+nc -w 2 -z 1.1.1.1 443 && exit 19
+touch /photos/f && exit 20
+echo changed | tee /files/f /anonymous/f /external/f || exit 21
+`+works)
+	expect(t, project, exitSafe, "side   alpine:3                  unchanged", "SAFE", "writing to "+dir+"/photos")
+	for name, got := range map[string]string{
+		"folder":    dockerCmd(t, "exec", project+"-web", "cat", "/files/f"),
+		"external":  dockerCmd(t, "exec", project+"-web", "cat", "/external/f"),
+		"anonymous": dockerCmd(t, "exec", project+"-web", "cat", "/anonymous/f"),
+	} {
+		if got != "live" {
+			t.Errorf("the live %s now says %q", name, got)
+		}
+	}
+}
+
+func TestLostData(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "compose.yml")
+	if err := os.Mkdir(filepath.Join(dir, "files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "files", "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE notes (x); INSERT INTO notes VALUES (1); CREATE TABLE unused (x)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	compose := func(tag, postgres string) {
+		write(t, file, fmt.Sprintf(`
+services:
+  app:
+    image: %s:%s
+    init: true
+    environment: {PGHOST: db, PGUSER: shop, PGPASSWORD: hunter2, PGDATABASE: shop}
+    volumes: ["./files:/files"]
+    healthcheck: %s
+    depends_on: {db: {condition: service_healthy}}
+  db:
+    image: postgres:%s-alpine
+    environment: {POSTGRES_USER: shop, POSTGRES_PASSWORD: hunter2}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "shop"], interval: 1s, retries: 30}
+volumes: {db: {}}
+`, ref, tag, health, postgres))
+	}
+	publish(t, ref+":1", "postgres:16-alpine", works)
+	compose("1", "16")
+	up(t, file)
+	query := func(q string) string {
+		return dockerCmd(t, "compose", "-p", project, "exec", "-T", "db", "psql", "-U", "shop", "-Atc", q)
+	}
+	query(`CREATE TABLE "Or'ders" (x int); INSERT INTO "Or'ders" VALUES (1); CREATE TABLE unused (x int)`)
+
+	publish(t, ref+":2", "postgres:16-alpine", "set -e; psql -c 'ALTER TABLE \"Or'\"'\"'ders\" ADD y int'; "+works)
+	compose("2", "16")
+	expect(t, project, exitSafe, "SAFE")
+
+	publish(t, ref+":3", "postgres:16-alpine", "set -e; psql -c 'DELETE FROM \"Or'\"'\"'ders\"'; rm /files/app.db; "+works)
+	compose("3", "16")
+	expect(t, project, exitCantTell, "table public.Or'ders in database shop (db)", "table notes in app.db")
+
+	compose("1", "17")
+	expect(t, project, exitFailed, "db stopped with error code 1")
+
+	if got := query(`SELECT count(*) FROM "Or'ders"`); got != "1" {
+		t.Errorf("the live table has %s rows", got)
+	}
 }
 
 // interrupt runs rehearse as a separate process, sends it a signal once it has

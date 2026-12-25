@@ -82,7 +82,7 @@ Services built from a local `build:` section keep their current image in the reh
 ## The flow
 
 1. **Look.** Read the running containers and the Compose file. Stop here with "can't tell" if the stack contains something [version one can't rehearse](#when-it-refuses).
-2. **Check room.** Estimate the copy size. Stop unless the disk would keep at least 10% or 5 GB free, whichever is larger, because filling the disk would hurt the live stack.
+2. **Check room.** Stop unless the disk has at least 10% or 5 GB free, whichever is larger, because filling the disk would hurt the live stack. This is checked again once the images are here and the copy size is known.
 3. **Download** the new images by digest.
 4. **Build an isolated network** and prove that it is isolated. This takes seconds, so it comes before the slow part.
 5. **Copy the data** into new volumes.
@@ -154,7 +154,11 @@ checks:
 timeout: 10m
 ```
 
-Every entry here is repeated in the report as something that was not fully tested.
+Every entry here except `checks` and `timeout` is repeated in the report as something that was not fully tested. A misspelled setting or an unknown service is an error, not ignored.
+
+- `start_empty` covers a service's volumes and the folders it writes to. Its read-only mounts and single files, such as a configuration file, are still copied. Storage that an unlisted service also uses can't start empty.
+- `read_only` folders are refused if they hold a socket or device.
+- `timeout` applies to each version separately. The default is 10 minutes.
 
 ## Isolating the copy
 
@@ -185,8 +189,12 @@ The network is not the only way out, so the copy's configuration is also changed
 | `container_name` | Removed, kept as a network alias | Names must be unique |
 | Fixed IP addresses | Removed | Avoids clashes |
 | External networks and volumes | Replaced with isolated copies | They belong to other stacks |
-| Restart policy | `on-failure`, limited tries | A copy must not come back after a reboot |
-| CPU and memory | Capped, low priority | The live stack comes first |
+| Restart policy | `on-failure`, limited tries, or none if the service has none | A copy must not come back after a reboot |
+| CPU and memory | Lowest priority, and stopped first if memory runs out | The live stack comes first |
+| Logging | Kept in Docker, limited in size | A remote log service must not hear from the copy |
+| Storage that the images ask for | New volumes that clean-up can find | Docker would create unlabelled ones |
+
+Compose creates the copy's containers without starting them. The tool then asks Docker what they can reach (networks, mounts, ports, rights, devices, logging), and stops if anything is not as planned. This catches mistakes in the changes above.
 
 ### When it refuses
 
@@ -196,19 +204,24 @@ Compose settings the tool does not recognise are also refused, rather than ignor
 
 ## Deciding the result
 
-**Checks:** every service that was running is still running, without restarts, for 60 seconds; health checks pass; `http` checks from `rehearse.yml` pass. HTTP checks run from a helper on the isolated network.
+**Checks:** every service that was running is still running, without restarts, for 60 seconds; health checks pass; `http` checks from `rehearse.yml` pass. HTTP checks run from a helper on the isolated network. They don't follow redirects, which usually lead to the public address, and they accept any certificate.
+
+A health check may fail for up to 3 minutes before it counts, because some apps report as unhealthy while they migrate. A service that is meant to finish, such as a migration job, passes when it exits without an error.
+
+The first round uses the current images with the Compose file as it is now, because Docker has no complete record of the old file. Storage is mounted as in the live containers.
 
 | Result | When |
 |---|---|
-| **Safe** | The current version passed on the copy, the new version passed too, and every updated service was covered by a health check or an `http` check |
+| **Safe** | The current version passed on the copy, the new version passed too, and every updated service was covered by a health check, an `http` check, a finished job, or reading its Postgres tables |
 | **Failed** | The current version passed, and the new version did not |
 | **Can't tell** | Everything else |
 
 In particular, these are "can't tell":
 
-- An updated service has neither kind of check. "It started" does not show that it works. The report suggests an `http` check to add.
+- An updated service has none of these. "It started" does not show that it works. The report suggests an `http` check to add.
 - The app was still starting, or migrating, when time ran out.
-- A Postgres or SQLite table that had rows is missing or empty after the update. This may be a normal migration, so the user should look.
+- A Postgres or SQLite table that had rows is missing or empty after the update. This may be a normal migration, so the user should look. The copy is stopped before SQLite files are read.
+- A service ran out of memory in the copy, or stopped by itself without an error.
 - Any copy, isolation or clean-up step failed.
 
 "Safe" means "this update worked on a copy of your data, with these checks". It cannot promise that every feature works, or that parts needing the internet do. The report says so in one line.
@@ -231,7 +244,7 @@ Everything created carries a label with the run's ID. Clean-up deletes only by t
 | The tool is killed or crashes | A small background process that notices the tool has gone |
 | Power loss or reboot | The next run, or `rehearse --cleanup`. The copy does not restart, but its data stays on disk until then. |
 
-A second label records which process owns the run, so clean-up never removes a rehearsal that is still going, even one started by another user. If it can't be sure, it leaves the run alone and says so. Downloaded images are removed unless they were already present or the update was applied.
+A second label records which process owns the run, so clean-up never removes a rehearsal that is still going, even one started by another user. If it can't be sure, it leaves the run alone and says so. Downloaded images can't carry a label, so a small labelled volume notes each one before its download starts. They are removed unless they were already present or the update was applied.
 
 ## Secrets
 
