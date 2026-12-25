@@ -329,15 +329,20 @@ volumes: {external: {external: true, name: %[4]s}}
 `, ref, project, health, outside))
 	publish(t, ref+":web", "alpine:3", "echo live > /anonymous/f; echo live > /external/f\n"+works)
 	up(t, file)
-	publish(t, ref+":web", "alpine:3", `set -ex
-[ ! -e /live.sock ]
-[ "$(cat /conf)$(cat /anonymous/f)$(cat /external/f)$(cat /files/f)$(cat /photos/f)" = conflivelivelivelive ]
-[ "$DOLLAR" = 'a$b' ]
-[ "$(cat /run/secrets/key)" = hunter2 ]
-nslookup `+project+`-web
-! nc -w 2 -z 1.1.1.1 443
-! touch /photos/f
-echo changed | tee /files/f /anonymous/f /external/f
+	publish(t, ref+":web", "alpine:3", `# Each check has its own error code, so that a failure says which one it was.
+[ ! -e /live.sock ] || exit 10
+[ "$(cat /conf)" = conf ] || exit 11
+[ "$(cat /anonymous/f)" = live ] || exit 12
+[ "$(cat /external/f)" = live ] || exit 13
+[ "$(cat /files/f)" = live ] || exit 14
+[ "$(cat /photos/f)" = live ] || exit 15
+[ "$DOLLAR" = 'a$b' ] || exit 16
+[ "$(cat /run/secrets/key)" = hunter2 ] || exit 17
+# Not nslookup, which fails if the machine has a search domain.
+getent hosts `+project+`-web || exit 18
+nc -w 2 -z 1.1.1.1 443 && exit 19
+touch /photos/f && exit 20
+echo changed | tee /files/f /anonymous/f /external/f || exit 21
 `+works)
 	expect(t, project, exitSafe, "side   alpine:3                  unchanged", "SAFE", "writing to "+dir+"/photos")
 	for name, got := range map[string]string{
