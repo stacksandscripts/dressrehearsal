@@ -151,11 +151,11 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 		out.Reasons = append([]string{"the current version didn't work on the copy either, so this says nothing about the update"}, texts(problems)...)
 		return out, nil
 	}
-	had, err := r.tables(ctx, before)
-	if err != nil {
+	if err := r.workingPages(ctx); err != nil {
 		return out, err
 	}
-	if err := r.workingPages(ctx); err != nil {
+	had, err := r.tables(ctx, before)
+	if err != nil {
 		return out, err
 	}
 	in.Step("the current version works on the copy", true)
