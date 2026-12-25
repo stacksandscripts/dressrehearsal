@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -155,7 +156,7 @@ func rehearse(t *testing.T, arg string) (int, string) {
 	t.Helper()
 	before := fingerprint(t)
 	var out bytes.Buffer
-	code := run(t.Context(), docker.CLI{}, []string{arg}, &out, &out)
+	code := run(t.Context(), docker.CLI{}, []string{arg}, nil, &out, &out)
 	if after := fingerprint(t); after != before {
 		t.Errorf("rehearse %s changed the host\nbefore:\n%s\nafter:\n%s", arg, before, after)
 	}
@@ -228,7 +229,7 @@ volumes: {data: {}}
 	}
 
 	var jsonOut, progress bytes.Buffer
-	code := run(t.Context(), docker.CLI{}, []string{project, "--json"}, &jsonOut, &progress)
+	code := run(t.Context(), docker.CLI{}, []string{project, "--json"}, nil, &jsonOut, &progress)
 	var got report
 	if err := json.Unmarshal(jsonOut.Bytes(), &got); err != nil {
 		t.Fatalf("%v\n%s", err, &jsonOut)
@@ -420,6 +421,136 @@ echo changed | tee /files/f /anonymous/f /external/f || exit 21
 		}
 	}
 }
+
+func TestApply(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "compose.yml")
+	compose := func(tag, optional string) {
+		write(t, file, fmt.Sprintf(`
+services:
+  app:
+    image: %s:%s
+    init: true
+    environment: {PASSWORD: "hunter2$$x"}
+    volumes: ["data:/data"]
+    healthcheck: %s
+  optional:
+    image: %[1]s:%[2]s
+    profiles: [extra]
+    labels: {a: "%[4]s"}
+volumes: {data: {}}
+`, ref, tag, health, optional))
+	}
+	try := func(answer string, args ...string) (int, string) {
+		t.Helper()
+		var out bytes.Buffer
+		var answers io.Reader
+		if answer != "" {
+			answers = strings.NewReader(answer)
+		}
+		code := run(t.Context(), docker.CLI{}, append([]string{project}, args...), answers, &out, &out)
+		if left := dockerCmd(t, "ps", "-aq", "--filter", "label=dressrehearsal.run") + dockerCmd(t, "volume", "ls", "-q", "--filter", "label=dressrehearsal.run"); left != "" {
+			t.Errorf("left %s behind", left)
+		}
+		if strings.Contains(out.String(), "hunter2") {
+			t.Errorf("a secret was printed:\n%s", &out)
+		}
+		return code, out.String()
+	}
+	check := func(code, wantCode int, out string, want ...string) {
+		t.Helper()
+		if code != wantCode {
+			t.Errorf("exit code %d, want %d\n%s", code, wantCode, out)
+		}
+		for _, w := range want {
+			if !strings.Contains(out, w) {
+				t.Errorf("output lacks %q\n%s", w, out)
+			}
+		}
+	}
+	live := func(command string) string {
+		t.Helper()
+		return dockerCmd(t, "compose", "-p", project, "exec", "-T", "app", "sh", "-c", command)
+	}
+
+	publish(t, ref+":1", "alpine:3", "echo one >> /data/log\n"+works)
+	compose("1", "x")
+	up(t, file)
+
+	// A newer version comes out while the person decides. They get the one that
+	// was rehearsed.
+	publish(t, ref+":1", "alpine:3", "echo two >> /data/log\n"+works)
+	before := fingerprint(t)
+	code, out := try("\n")
+	check(code, exitSafe, out, "SAFE", "[y/N]", "Your live stack was not changed")
+	if after := fingerprint(t); after != before {
+		t.Errorf("saying no changed the host\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	code, out = try("y\ny\n")
+	check(code, exitSafe, out, "Type the stack's name ("+project+")", "nothing was applied")
+	if after := fingerprint(t); after != before {
+		t.Errorf("a wrong name changed the host\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	var out2 bytes.Buffer
+	code = run(t.Context(), docker.CLI{}, []string{project}, readerFunc(func(p []byte) (int, error) {
+		publish(t, ref+":1", "alpine:3", "echo three >> /data/log\n"+works)
+		return copy(p, "yes\n"+project+"\n"), nil
+	}), &out2, &out2)
+	check(code, exitSafe, out2.String(), "SAFE", "✓ the live stack works", "APPLIED: "+project+" runs the update")
+	if got := live("cat /data/log"); got != "one\ntwo" {
+		t.Errorf("the live data is %q", got)
+	}
+	if got := dockerCmd(t, "compose", "-p", project, "ps", "--all", "--services"); got != "app" {
+		t.Errorf("the stack now has %q", got)
+	}
+
+	// The third version is an update again, and Compose agrees that the second
+	// was fully applied.
+	code, out = try("", "--apply", "--json")
+	var got report
+	if err := json.Unmarshal([]byte(out[strings.Index(out, "\n{")+1:]), &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if code != exitSafe || !got.Applied || got.Result != resultSafe || len(got.ApplyProblems) != 0 || !got.Services[0].ImageChanged || got.Services[0].SettingsChanged {
+		t.Errorf("exit code %d\n%s", code, out)
+	}
+	expect(t, project, exitSafe, "Nothing to update")
+
+	// If the file changes meanwhile, the rehearsal says nothing about it.
+	publish(t, ref+":4", "alpine:3", "echo four >> /data/log\n"+works)
+	compose("4", "x")
+	out2.Reset()
+	before = fingerprint(t)
+	code = run(t.Context(), docker.CLI{}, []string{project}, readerFunc(func(p []byte) (int, error) {
+		compose("4", "y")
+		return copy(p, "y\n"+project+"\n"), nil
+	}), &out2, &out2)
+	check(code, exitApplyFailed, out2.String(), "NOT APPLIED", "Compose configuration changed", "Your live stack was not changed")
+	if after := fingerprint(t); after != before {
+		t.Errorf("a refused update changed the host\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+
+	// This one works on the copy, and breaks where there is a way out.
+	write(t, filepath.Join(dir, "rehearse.yml"), "timeout: 15s\n")
+	publish(t, ref+":5", "alpine:3", "ip route | grep -q default || touch /tmp/ok\nexec sleep 300\n")
+	compose("5", "x")
+	code, out = try("", "--apply")
+	check(code, exitApplyFailed, out, "SAFE", "APPLIED, BUT "+project+" HAS A PROBLEM", "app fails its health check", "docker compose -p "+project+" logs")
+
+	// An unsafe update is never applied.
+	publish(t, ref+":6", "alpine:3", crash)
+	compose("6", "x")
+	dockerCmd(t, "compose", "-p", project, "exec", "app", "touch", "/tmp/ok")
+	code, out = try(project+"\n", "--apply")
+	if code == exitSafe || strings.Contains(out, "APPLIED") || strings.Contains(out, "Applying") {
+		t.Errorf("exit code %d\n%s", code, out)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestLostData(t *testing.T) {
 	ref := registry(t)

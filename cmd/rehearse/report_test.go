@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -79,5 +80,66 @@ func TestJSONReport(t *testing.T) {
 func TestFlagsInAnyOrder(t *testing.T) {
 	if got := strings.Join(flagsFirst([]string{"shop", "--json"}), " "); got != "--json shop" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestConfirm(t *testing.T) {
+	r := newReport("shop", io.Discard)
+	r.Services = []serviceReport{{Name: "app", ImageChanged: true}, {Name: "db"}}
+	for _, tc := range []struct {
+		answers string
+		wanted  bool // --apply was given
+		want    bool
+	}{
+		{"y\nshop\n", false, true},
+		{" YES \n shop \n", false, true},
+		{"y\n", false, false},
+		{"y\ny\n", false, false},
+		{"y\nShop\n", false, false},
+		{"y\n\nshop\n", false, false},
+		{"shop\n", false, false},
+		{"\nshop\n", false, false},
+		{"", false, false},
+		{"shop\n", true, true},
+		{"y\n", true, false},
+		{"", true, false},
+	} {
+		var out bytes.Buffer
+		if got := confirm(t.Context(), r, tc.wanted, strings.NewReader(tc.answers), &out); got != tc.want {
+			t.Errorf("%q, --apply %v: got %v", tc.answers, tc.wanted, got)
+		}
+		if tc.want && !strings.Contains(out.String(), "not the copy: app.\n") {
+			t.Errorf("didn't say what changes:\n%s", &out)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	never, _ := io.Pipe()
+	if confirm(ctx, r, true, never, io.Discard) {
+		t.Error("an interrupted question counted as a yes")
+	}
+}
+
+func TestAppliedReport(t *testing.T) {
+	for _, tc := range []struct {
+		apply *rehearsal.Applied
+		code  int
+		want  string
+	}{
+		{nil, exitSafe, ""},
+		{&rehearsal.Applied{Touched: true}, exitSafe, "APPLIED: shop"},
+		{&rehearsal.Applied{Touched: true, Problems: []string{"x"}}, exitApplyFailed, "APPLIED, BUT shop"},
+		{&rehearsal.Applied{Problems: []string{"x"}}, exitApplyFailed, "NOT APPLIED"},
+	} {
+		r := newReport("shop", io.Discard)
+		// Once for the question, and again with the answer's outcome.
+		r.rehearsed(rehearsal.Outcome{Verdict: rehearsal.Safe, NotTested: []string{"a"}})
+		r.rehearsed(rehearsal.Outcome{Verdict: rehearsal.Safe, NotTested: []string{"a"}, Apply: tc.apply})
+		r.finish(nil)
+		var out bytes.Buffer
+		r.writeApplied(&out)
+		if r.ExitCode != tc.code || !strings.Contains(out.String(), tc.want) || len(r.NotTested) != 1 {
+			t.Errorf("%+v: exit code %d, %q, %v", tc.apply, r.ExitCode, &out, r.NotTested)
+		}
 	}
 }

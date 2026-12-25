@@ -39,6 +39,11 @@ type report struct {
 	Started   time.Time       `json:"started_at"`
 	Finished  time.Time       `json:"finished_at"`
 
+	Applied       bool     `json:"applied"` // the live stack was updated, even if something went wrong then
+	ApplyProblems []string `json:"apply_problems"`
+
+	tried    bool // to apply it
+	shown    bool // the result has been printed
 	progress io.Writer
 	lastStep time.Time
 }
@@ -67,6 +72,7 @@ func newReport(name string, progress io.Writer) *report {
 		Version: 1, Stack: name, Result: resultCantTell, Started: now, lastStep: now, progress: progress,
 		// Empty lists rather than null are easier on whoever reads the JSON.
 		Reasons: []string{}, NotTested: []string{}, Services: []serviceReport{}, Notes: []string{}, Copied: []copyReport{},
+		ApplyProblems: []string{},
 	}
 }
 
@@ -112,6 +118,7 @@ func (r *report) step(what string, ok bool) {
 	fmt.Fprintf(r.progress, "  %s %s%s\n", mark, what, took)
 }
 
+// rehearsed records the outcome. It is called again once the update is applied.
 func (r *report) rehearsed(o rehearsal.Outcome) {
 	switch o.Verdict {
 	case rehearsal.Safe:
@@ -119,8 +126,13 @@ func (r *report) rehearsed(o rehearsal.Outcome) {
 	case rehearsal.Failed:
 		r.Result = resultFailed
 	}
-	r.Reasons = append(r.Reasons, o.Reasons...)
-	r.NotTested = append(r.NotTested, o.NotTested...)
+	r.Reasons = append([]string{}, o.Reasons...)
+	r.NotTested = append([]string{}, o.NotTested...)
+	r.Copied = []copyReport{}
+	if o.Apply != nil {
+		r.tried, r.Applied = true, o.Apply.Touched
+		r.ApplyProblems = append(r.ApplyProblems, o.Apply.Problems...)
+	}
 	r.Logs, r.Bytes = o.Logs, o.Bytes
 	for _, c := range o.Copied {
 		r.Copied = append(r.Copied, copyReport{c.Source.String(), c.Start.Round(time.Second), c.End.Round(time.Second)})
@@ -135,8 +147,11 @@ func (r *report) finish(redactor *stack.Redactor) {
 	r.Finished = time.Now().Round(time.Second)
 	r.Started = r.Started.Round(time.Second)
 	r.ExitCode = map[string]int{resultSafe: exitSafe, resultNoUpdate: exitSafe, resultFailed: exitFailed, resultCantTell: exitCantTell}[r.Result]
+	if len(r.ApplyProblems) > 0 {
+		r.ExitCode = exitApplyFailed
+	}
 	if redactor != nil {
-		for _, list := range [][]string{r.Reasons, r.Notes, r.NotTested} {
+		for _, list := range [][]string{r.ApplyProblems, r.Reasons, r.Notes, r.NotTested} {
 			for i := range list {
 				list[i] = redactor.Report(list[i])
 			}
@@ -152,6 +167,7 @@ func (r *report) writeJSON(out io.Writer) error {
 }
 
 func (r *report) writeResult(out io.Writer) {
+	r.shown = true
 	reasons := r.Reasons
 	switch r.Result {
 	case resultNoUpdate:
@@ -196,4 +212,29 @@ func (r *report) writeResult(out io.Writer) {
 		fmt.Fprintln(out, "    Known secrets are hidden, but read them before you share them.")
 	}
 	fmt.Fprintln(out, "  Your live stack was not changed.")
+}
+
+// writeApplied says how applying the update went, if that was tried.
+func (r *report) writeApplied(out io.Writer) {
+	if !r.tried {
+		return
+	}
+	switch {
+	case len(r.ApplyProblems) == 0:
+		fmt.Fprintf(out, "\nAPPLIED: %s runs the update, and it works.\n", r.Stack)
+		return
+	case r.Applied:
+		fmt.Fprintf(out, "\nAPPLIED, BUT %s HAS A PROBLEM:\n", r.Stack)
+	default:
+		fmt.Fprint(out, "\nNOT APPLIED:\n")
+	}
+	for _, p := range r.ApplyProblems {
+		fmt.Fprintf(out, "  %s\n", p)
+	}
+	if r.Applied {
+		fmt.Fprintf(out, "  To see why: docker compose -p %s logs\n", r.Stack)
+		fmt.Fprintln(out, "  Going back to the old version may need your backup, if the update changed the data.")
+	} else {
+		fmt.Fprintln(out, "  Your live stack was not changed.")
+	}
 }

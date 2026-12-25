@@ -29,15 +29,21 @@ type Config struct {
 
 var unsetVar = regexp.MustCompile(`The \\?"([A-Za-z0-9_]+)\\?" variable is not set`)
 
-// LoadConfig asks Compose to resolve the project's files as they are on disk now.
-func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, error) {
-	base := []string{"compose", "--project-name", p.Name, "--project-directory", p.WorkingDir}
+// composeArgs starts a Compose command on the project's own files.
+func (p *Project) composeArgs() []string {
+	args := []string{"compose", "--project-name", p.Name, "--project-directory", p.WorkingDir}
 	for _, f := range p.Files {
-		base = append(base, "--file", f)
+		args = append(args, "--file", f)
 	}
 	for _, f := range p.EnvFiles {
-		base = append(base, "--env-file", f)
+		args = append(args, "--env-file", f)
 	}
+	return args
+}
+
+// LoadConfig asks Compose to resolve the project's files as they are on disk now.
+func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, error) {
+	base := p.composeArgs()
 	// Running services can belong to a profile, and are left out without this.
 	base = append(base, "--profile", "*", "config")
 

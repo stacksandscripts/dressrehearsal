@@ -33,8 +33,9 @@ type Outcome struct {
 	NotTested []string // what the verdict doesn't cover
 	Bytes     int64    // size of the copied data
 	Copied    []sandbox.Taken
-	Logs      string // folder with the copy's logs, if they were saved
-	LogsError string // why they couldn't be saved
+	Logs      string   // folder with the copy's logs, if they were saved
+	LogsError string   // why they couldn't be saved
+	Apply     *Applied // what happened to the live stack, if it was to be updated
 }
 
 // Input is what to rehearse.
@@ -45,6 +46,10 @@ type Input struct {
 	Changes  []stack.Change
 	Redactor *stack.Redactor
 	Step     func(what string, ok bool) // called after each step, to show progress
+
+	// Apply decides whether to update the live stack. It is only called after a
+	// safe rehearsal, once the copy is gone. If it is nil, nothing is applied.
+	Apply func(Outcome) bool
 }
 
 type rehearsal struct {
@@ -78,10 +83,23 @@ func Run(ctx context.Context, d docker.Runner, in Input) (out Outcome, err error
 				out.LogsError = logErr.Error()
 			}
 		}
-		if closeErr := run.Close(ctx); closeErr != nil {
+		if closeErr := run.CloseCopy(ctx); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		} else if err == nil {
 			in.Step("cleaned up", true)
+		}
+		if err == nil && out.Verdict == Safe && in.Apply != nil && in.Apply(out) {
+			out.Apply = r.apply(ctx, in)
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		closeErr := run.Close(ctx)
+		if closeErr != nil && out.Apply != nil {
+			// The live stack has its own result by now.
+			out.Apply.Problems = append(out.Apply.Problems, closeErr.Error())
+		} else if err = errors.Join(err, closeErr); err != nil && out.Apply != nil {
+			err = nil
 		}
 	}()
 	return r.rehearse(ctx, in)
@@ -293,16 +311,27 @@ func (r *rehearsal) empty(ctx context.Context) (string, error) {
 	return volume, err
 }
 
-// webChecks makes the requests from rehearse.yml.
+// webChecks makes the requests from rehearse.yml to the copy.
 func (r *rehearsal) webChecks(ctx context.Context, updated bool) ([]problem, error) {
+	return r.request(ctx, func(s *service) string {
+		if s.change.Added && !updated {
+			return ""
+		}
+		return r.networkOf(s)
+	})
+}
+
+// request makes the requests from rehearse.yml, each from the network that
+// networkFor returns. It leaves out a service that has none.
+func (r *rehearsal) request(ctx context.Context, networkFor func(*service) string) ([]problem, error) {
 	var problems []problem
 	for _, name := range slices.Sorted(maps.Keys(r.settings.Checks)) {
-		s := r.service(name)
-		if s.change.Added && !updated {
+		network := networkFor(r.service(name))
+		if network == "" {
 			continue
 		}
 		c := r.settings.Checks[name]
-		wrong, err := r.run.Get(ctx, r.networkOf(s), sandbox.Get{URL: c.HTTP, Status: c.Status, Contains: c.Contains})
+		wrong, err := r.run.Get(ctx, network, sandbox.Get{URL: c.HTTP, Status: c.Status, Contains: c.Contains})
 		if err != nil {
 			return nil, err
 		}
