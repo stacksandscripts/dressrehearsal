@@ -20,12 +20,16 @@ import (
 
 // Commands this program only gives to itself.
 const (
-	cmdListen = "__listen"
-	cmdProbe  = "__probe"
-	cmdReap   = "__reap"
-	cmdScan   = "__scan"
-	cmdCopy   = "__copy"
-	cmdSame   = "__same_postgres"
+	cmdListen  = "__listen"
+	cmdProbe   = "__probe"
+	cmdReap    = "__reap"
+	cmdScan    = "__scan"
+	cmdCopy    = "__copy"
+	cmdSame    = "__same_postgres"
+	cmdTables  = "__tables"
+	cmdSpecial = "__special_files"
+	cmdGet     = "__get"
+	cmdRoom    = "__room"
 )
 
 const (
@@ -60,16 +64,39 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 			return 1, true
 		}
 		return 0, true
-	case cmdScan, cmdCopy, cmdSame:
+	case cmdScan, cmdCopy, cmdSame, cmdTables, cmdSpecial, cmdGet, cmdRoom:
 		var res helperResult
 		var err error
 		switch args[0] {
 		case cmdScan:
-			res.Report, err = copier.Scan(liveDir, copyDir)
+			var opt copier.Options
+			if err = decode(args, &opt); err == nil {
+				res.Report, err = copier.Scan(liveDir, copyDir, opt)
+			}
 		case cmdCopy:
-			err = copier.Copy(liveDir, copyDir, args[1:]...)
+			var opt copier.Options
+			if err = decode(args, &opt); err == nil {
+				err = copier.Copy(liveDir, copyDir, opt)
+			}
+		case cmdTables:
+			var databases []string
+			if err = decode(args, &databases); err == nil {
+				res.Tables, err = copier.Tables(copyDir, databases)
+			}
+		case cmdSpecial:
+			res.Report.Skipped, err = copier.SpecialFiles(liveDir)
+		case cmdGet:
+			var get Get
+			if err = decode(args, &get); err == nil {
+				err = get.do()
+			}
+		case cmdRoom:
+			res.Report.DiskFree, res.Report.DiskTotal, err = copier.Room(copyDir)
 		case cmdSame:
-			err = copier.SamePostgres(liveDir, copyDir, strings.Join(args[1:], " "))
+			var folder string
+			if err = decode(args, &folder); err == nil {
+				err = copier.SamePostgres(liveDir, copyDir, folder)
+			}
 		}
 		if err != nil {
 			res.Error = err.Error()
@@ -85,6 +112,13 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 		return reap(docker.CLI{}, args[1], stdin), true
 	}
 	return 0, false
+}
+
+func decode(args []string, into any) error {
+	if len(args) != 2 {
+		return errors.New("wrong number of arguments")
+	}
+	return json.Unmarshal([]byte(args[1]), into)
 }
 
 func accept(l net.Listener) {

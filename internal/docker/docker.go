@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -38,8 +40,8 @@ func (c CLI) Run(ctx context.Context, args ...string) ([]byte, []byte, error) {
 
 // RunInput implements Runner.
 func (CLI) RunInput(ctx context.Context, stdin io.Reader, args ...string) ([]byte, []byte, error) {
-	// Containers run for as long as their work takes, such as copying data.
-	if args[0] != "run" {
+	// Some commands take as long as their work does, such as copying data.
+	if !slices.Contains([]string{"run", "pull", "compose"}, args[0]) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, commandTimeout)
 		defer cancel()
@@ -50,7 +52,11 @@ func (CLI) RunInput(ctx context.Context, stdin io.Reader, args ...string) ([]byt
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, &stdout, &stderr
 	// Ctrl+C in a terminal goes to a whole process group. Keeping docker out of
 	// ours means a second Ctrl+C can't kill the commands that are cleaning up.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// If this program is killed, a long download must not carry on without it.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	// The system watches the thread that starts the command, so keep it around.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cmd.WaitDelay = 5 * time.Second
 
 	err := cmd.Run()

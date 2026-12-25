@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,9 @@ type Config struct {
 	Services  map[string]map[string]json.RawMessage
 	TopLevel  []string          // top-level sections in use
 	Networks  []string          // names used inside the file, such as "default"
+	Volumes   map[string]string // Docker's name for each volume named in the file
+	Secrets   json.RawMessage
+	Configs   json.RawMessage
 	Hashes    map[string]string // Compose's own fingerprint of each service's settings
 	UnsetVars []string          // variables the file uses that have no value here
 }
@@ -48,9 +52,16 @@ func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, erro
 		return nil, errors.New("couldn't understand the resolved Compose file")
 	}
 	var networks map[string]json.RawMessage
-	if isSet(top["networks"]) && json.Unmarshal(top["networks"], &networks) != nil {
+	var volumes map[string]struct{ Name string }
+	if isSet(top["networks"]) && json.Unmarshal(top["networks"], &networks) != nil ||
+		isSet(top["volumes"]) && json.Unmarshal(top["volumes"], &volumes) != nil {
 		return nil, errors.New("couldn't understand the resolved Compose file")
 	}
+	cfg.Volumes = map[string]string{}
+	for key, v := range volumes {
+		cfg.Volumes[key] = v.Name
+	}
+	cfg.Secrets, cfg.Configs = top["secrets"], top["configs"]
 	cfg.Networks = slices.Sorted(maps.Keys(networks))
 	for name, v := range top {
 		if isSet(v) {
@@ -68,10 +79,9 @@ func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, erro
 	if err != nil {
 		return nil, composeError(err, p)
 	}
-	for line := range strings.Lines(string(out)) {
-		if f := strings.Fields(line); len(f) == 2 {
-			cfg.Hashes[f[0]] = f[1]
-		}
+	maps.Copy(cfg.Hashes, hashes(out))
+	if err := cfg.rehash(ctx, d, p, top); err != nil {
+		return nil, err
 	}
 	for name := range cfg.Services {
 		if cfg.Hashes[name] == "" {
@@ -79,6 +89,64 @@ func LoadConfig(ctx context.Context, d docker.Runner, p *Project) (*Config, erro
 		}
 	}
 	return cfg, nil
+}
+
+func hashes(out []byte) map[string]string {
+	all := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		if f := strings.Fields(line); len(f) == 2 {
+			all[f[0]] = f[1]
+		}
+	}
+	return all
+}
+
+// rehash corrects the fingerprints of services that share another one's network,
+// processes or memory. Compose fingerprints those after it has replaced the
+// other service's name with its container, so they'd always look changed.
+func (c *Config) rehash(ctx context.Context, d docker.Runner, p *Project, top map[string]json.RawMessage) error {
+	services := map[string]map[string]json.RawMessage{}
+	var sharing []string
+	for name, svc := range c.Services {
+		svc = maps.Clone(svc)
+		services[name] = svc
+		for _, key := range []string{"network_mode", "pid", "ipc"} {
+			var mode string
+			json.Unmarshal(svc[key], &mode)
+			other, shares := strings.CutPrefix(mode, "service:")
+			if !shares {
+				continue
+			}
+			i := slices.IndexFunc(p.Containers, func(l Container) bool { return l.Service == other })
+			if i < 0 {
+				continue
+			}
+			svc[key], _ = json.Marshal("container:" + p.Containers[i].ID)
+			sharing = append(sharing, name)
+		}
+	}
+	if len(sharing) == 0 {
+		return nil
+	}
+	top = maps.Clone(top)
+	var err error
+	if top["services"], err = json.Marshal(services); err != nil {
+		return errors.New("couldn't work out which settings changed")
+	}
+	file, err := json.Marshal(top)
+	if err != nil {
+		return errors.New("couldn't work out which settings changed")
+	}
+	out, _, err := d.RunInput(ctx, bytes.NewReader(file), "compose", "--project-name", p.Name,
+		"--project-directory", p.WorkingDir, "--env-file", "/dev/null", "--file", "-", "--profile", "*", "config", "--hash", "*")
+	if err != nil {
+		return composeError(err, p)
+	}
+	fixed := hashes(out)
+	for _, name := range sharing {
+		c.Hashes[name] = fixed[name]
+	}
+	return nil
 }
 
 // composeError leaves out Compose's own message, which can quote secrets.
@@ -89,6 +157,10 @@ func composeError(err error, p *Project) error {
 	return fmt.Errorf("Compose can't read %s; run \"docker compose config --quiet\" in %s to see why",
 		strings.Join(p.Files, ", "), p.WorkingDir)
 }
+
+// Unescape returns a value from the resolved file as it really is. Compose
+// doubles every dollar sign in its output.
+func Unescape(s string) string { return strings.ReplaceAll(s, "$$", "$") }
 
 // isSet reports whether a resolved setting has any effect. Compose prints some
 // unused settings as null or as empty objects, possibly nested.

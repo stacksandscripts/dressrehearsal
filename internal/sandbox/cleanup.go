@@ -18,6 +18,7 @@ var kinds = []struct {
 	list, remove []string
 }{
 	{"containers", []string{"ps", "--all", "--quiet", "--no-trunc"}, []string{"rm", "--force", "--volumes"}},
+	{"downloaded images", nil, nil}, // see removeDownloads
 	{"networks", []string{"network", "ls", "--quiet", "--no-trunc"}, []string{"network", "rm"}},
 	{"volumes", []string{"volume", "ls", "--quiet"}, []string{"volume", "rm", "--force"}},
 	{"images", []string{"images", "--quiet", "--no-trunc"}, []string{"rmi", "--force"}},
@@ -36,6 +37,12 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 	for range 20 {
 		left, lastErr = nil, nil
 		for _, k := range kinds {
+			if k.list == nil {
+				if err := removeDownloads(ctx, d, id); err != nil {
+					return err
+				}
+				continue
+			}
 			out, stderr, err := d.Run(ctx, append(slices.Clone(k.list), "--filter", "label="+labelRun+"="+id)...)
 			if err != nil {
 				return docker.Error("couldn't list what to clean up", err, stderr)
@@ -61,6 +68,21 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 		}
 	}
 	return fmt.Errorf("couldn't clean up run %s, which still has %s (%v)", id, strings.Join(left, ", "), lastErr)
+}
+
+// removeDownloads removes the images that the run noted before downloading them.
+// Failures don't matter: the image may never have arrived, or the user may have
+// started using it, in which case Docker rightly refuses.
+func removeDownloads(ctx context.Context, d docker.Runner, id string) error {
+	out, stderr, err := d.Run(ctx, "volume", "ls", "--filter", "label="+labelRun+"="+id,
+		"--filter", "label="+labelImage, "--format", fmt.Sprintf("{{.Label %q}}", labelImage))
+	if err != nil {
+		return docker.Error("couldn't list what to clean up", err, stderr)
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		d.Run(ctx, "rmi", ref)
+	}
+	return nil
 }
 
 // Sweep removes what earlier runs left behind when they were killed or the

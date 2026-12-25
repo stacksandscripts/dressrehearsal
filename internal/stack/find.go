@@ -55,6 +55,7 @@ type Mount struct {
 	Name        string // of a volume
 	Source      string // path on the host
 	Destination string // path in the container
+	RW          bool
 }
 
 // Project is a Compose project that is running on this host.

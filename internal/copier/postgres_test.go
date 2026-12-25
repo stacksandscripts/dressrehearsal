@@ -22,7 +22,7 @@ func TestPostgresFolders(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(live, "postmaster.pid"),
 		[]byte("1\n/var/lib/postgresql/16/data\n1798185508\n5433\n/run/postgresql\n*\n"), 0o600))
 
-	r, err := Scan(src, dst)
+	r, err := Scan(src, dst, Options{})
 	must(t, err)
 	if len(r.Postgres) != 1 || len(r.Problems) != 0 {
 		t.Fatalf("got %+v", r)
@@ -32,7 +32,7 @@ func TestPostgresFolders(t *testing.T) {
 		t.Errorf("got %+v", pg)
 	}
 
-	must(t, Copy(src, dst, pg.Folder))
+	must(t, Copy(src, dst, Options{LeaveEmpty: []string{pg.Folder}}))
 	if !exists(filepath.Join(dst, "15/data/PG_VERSION")) {
 		t.Error("didn't copy the unused folder")
 	}
@@ -53,7 +53,7 @@ func TestPostgresNoteUnreadable(t *testing.T) {
 	src := t.TempDir()
 	dir := cluster(t, src, ".", "current-")
 	must(t, os.WriteFile(filepath.Join(dir, "postmaster.pid"), []byte("1\n"), 0o600))
-	if _, err := Scan(src, src); err == nil {
+	if _, err := Scan(src, src, Options{}); err == nil {
 		t.Error("accepted a server that can't be identified")
 	}
 }

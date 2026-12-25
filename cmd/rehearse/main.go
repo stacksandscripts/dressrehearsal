@@ -14,9 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
-	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
+	"github.com/stacksandscripts/dressrehearsal/internal/rehearsal"
 	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
 	"github.com/stacksandscripts/dressrehearsal/internal/stack"
 )
@@ -24,6 +24,7 @@ import (
 // Exit codes. Callers such as updaters rely on these: only 0 means go ahead.
 const (
 	exitSafe     = 0
+	exitFailed   = 1
 	exitCantTell = 2
 )
 
@@ -35,13 +36,13 @@ Try the update before it goes live.
 <stack> is a name from "docker compose ls", or a path to the Compose file of a
 running stack.
 
-This early version finds the update, checks that the stack can be rehearsed, and
-copies its data into an isolated place. It doesn't run the rehearsal yet, and it
-never touches the live stack.
+It copies the stack and its data into an isolated place, runs the current version
+there, then the update, and says whether that worked. The live stack is never
+touched. Exceptions and extra checks go in rehearse.yml, beside the Compose file.
 
 --cleanup removes anything left by a run that was interrupted.
 
-Exit codes: 0 nothing to update (or cleaned up), 2 can't tell.
+Exit codes: 0 safe, nothing to update or cleaned up; 1 failed; 2 can't tell.
 `
 
 func main() {
@@ -95,7 +96,11 @@ func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (in
 	if err != nil {
 		return 0, err
 	}
-	refusals := stack.Refusals(project, cfg, host)
+	settings, err := stack.LoadSettings(project, cfg)
+	if err != nil {
+		return 0, err
+	}
+	refusals := stack.Refusals(project, cfg, settings, host)
 	if len(refusals) > 0 {
 		fmt.Fprintf(out, "CAN'T TELL: %s can't be rehearsed safely.\n", project.Name)
 		for _, r := range refusals {
@@ -118,69 +123,34 @@ func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (in
 	if !slices.ContainsFunc(changes, stack.Change.Changed) {
 		return exitCantTell, nil
 	}
-	if err := prepare(ctx, d, project, cfg, out); err != nil {
+	outcome, err := rehearsal.Run(ctx, d, rehearsal.Input{
+		Project: project, Config: cfg, Settings: settings, Changes: changes,
+		Step: func(done string) { fmt.Fprintf(out, "  ✓ %s\n", done) },
+	})
+	if err != nil {
 		return 0, err
 	}
-	fmt.Fprintln(out, "\nCAN'T TELL: there is an update, but this version can't run the rehearsal yet.")
+	return conclude(out, outcome), nil
+}
+
+func conclude(out io.Writer, o rehearsal.Outcome) int {
+	code, title := exitCantTell, "CAN'T TELL"
+	switch o.Verdict {
+	case rehearsal.Safe:
+		code, title = exitSafe, "SAFE: the update worked on a copy of your data."
+	case rehearsal.Failed:
+		code, title = exitFailed, "FAILED: the update doesn't work on a copy of your data."
+	}
+	fmt.Fprintf(out, "\n%s\n", title)
+	for _, r := range o.Reasons {
+		fmt.Fprintf(out, "  %s\n", r)
+	}
+	fmt.Fprintln(out, "  Not tested:")
+	for _, n := range o.NotTested {
+		fmt.Fprintf(out, "    - %s\n", n)
+	}
 	fmt.Fprintln(out, "  Your live stack was not changed.")
-	return exitCantTell, nil
-}
-
-// prepare builds the networks for a copy, proves nothing can get out of them,
-// copies the stack's data, and removes it all again.
-func prepare(ctx context.Context, d docker.Runner, p *stack.Project, cfg *stack.Config, out io.Writer) (err error) {
-	if _, _, err := sandbox.Sweep(ctx, d); err != nil {
-		return err
-	}
-	run, err := sandbox.Start(ctx, d)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := run.Close(ctx); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		} else if err == nil {
-			fmt.Fprintln(out, "  ✓ cleaned up")
-		}
-	}()
-	if _, err := run.Networks(ctx, cfg.Networks); err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "  ✓ the copy is cut off from the network")
-
-	started := time.Now()
-	copies, err := run.Copy(ctx, live(p))
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "  ✓ copied data (%s in %s)\n", sandbox.Size(copies.Bytes), time.Since(started).Round(time.Second))
-	return nil
-}
-
-// live describes the stack's containers for copying. Their storage comes from the
-// containers, not the Compose file, so it includes volumes that only the images
-// ask for.
-func live(p *stack.Project) []sandbox.Container {
-	var all []sandbox.Container
-	for _, c := range p.Containers {
-		lc := sandbox.Container{
-			ID:               c.ID,
-			Image:            c.ImageID,
-			Running:          c.Running,
-			PostgresUser:     c.Getenv("POSTGRES_USER"),
-			PostgresPassword: c.Getenv("POSTGRES_PASSWORD"),
-		}
-		for _, m := range c.Mounts {
-			switch m.Type {
-			case "volume":
-				lc.Mounts = append(lc.Mounts, sandbox.Mount{Source: sandbox.Source{Volume: m.Name}, Destination: m.Destination})
-			case "bind":
-				lc.Mounts = append(lc.Mounts, sandbox.Mount{Source: sandbox.Source{Path: m.Source}, Destination: m.Destination})
-			}
-		}
-		all = append(all, lc)
-	}
-	return all
+	return code
 }
 
 func sweep(ctx context.Context, d docker.Runner, out io.Writer) int {

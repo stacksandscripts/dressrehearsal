@@ -31,15 +31,16 @@ func serving(containers []Container, s Source, pg copier.Postgres) []Container {
 // copyPostgres makes a copy of a live server's files with Postgres's own backup
 // tool, from the same image the server runs. The tool gets a container of its
 // own that shares the server's network. Running it inside the live container
-// instead could leave it there if this program is killed.
-func (r *Run) copyPostgres(ctx context.Context, servers []Container, pg copier.Postgres, volume string) error {
+// instead could leave it there if this program is killed. It returns the ID of
+// the live container it copied from.
+func (r *Run) copyPostgres(ctx context.Context, servers []Container, pg copier.Postgres, volume string) (string, error) {
 	err := errors.New("no server to copy it from")
 	for _, c := range servers {
 		if err = r.baseBackup(ctx, c, pg, volume); err == nil || ctx.Err() != nil {
-			return err
+			return c.ID, err
 		}
 	}
-	return err
+	return "", err
 }
 
 func (r *Run) baseBackup(ctx context.Context, c Container, pg copier.Postgres, volume string) error {
