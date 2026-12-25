@@ -181,6 +181,35 @@ func TestSQLiteUnderWrites(t *testing.T) {
 	}
 }
 
+// Giving up on a busy database must be reported as such. Between writes it can
+// look idle, which must not send it down the path for unused databases.
+func TestSQLiteTooBusy(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	path := filepath.Join(src, "app.db")
+	db := database(t, path, "delete")
+	_, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 12000)
+		INSERT INTO t(v) SELECT hex(randomblob(400)) FROM n`)
+	must(t, err)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(pause * 3 / 4):
+				db.Exec("INSERT INTO t(v) VALUES ('x')")
+			}
+		}
+	})
+	err = copySQLite(path, filepath.Join(dst, "app.db"))
+	close(stop)
+	wg.Wait()
+	if err == nil || !strings.Contains(err.Error(), "too often") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestSQLiteDamaged(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	path := filepath.Join(src, "app.db")

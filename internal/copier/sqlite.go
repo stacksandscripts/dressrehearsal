@@ -26,6 +26,8 @@ const (
 	maxRestarts  = 50
 )
 
+var errOpen = errors.New("couldn't open it")
+
 var companionSuffixes = []string{"-wal", "-shm", "-journal"}
 
 func isSQLite(path string) (bool, error) {
@@ -46,7 +48,7 @@ func isSQLite(path string) (bool, error) {
 // checks that the copy is sound.
 func copySQLite(from, to string) error {
 	err := backup(from, to, "mode=ro")
-	if err != nil {
+	if errors.Is(err, errOpen) {
 		// A database in the newer "WAL" mode that nothing has open can't be opened
 		// from a read-only mount. SQLite can read it if promised that nobody will
 		// write to it, which has to be checked before and after.
@@ -63,6 +65,10 @@ func copySQLite(from, to string) error {
 		if after, idle := idleState(from); !idle || !sameFile(before, after) {
 			return errors.New("the app started using it during the copy; try again")
 		}
+		err = nil
+	}
+	if err != nil {
+		return err
 	}
 	return check(to)
 }
@@ -111,7 +117,7 @@ func backup(from, to, options string) error {
 
 	var mode string
 	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
-		return fmt.Errorf("couldn't open it: %w", err)
+		return fmt.Errorf("%w: %w", errOpen, err)
 	}
 	conn, err := db.Conn(context.Background())
 	if err != nil {
