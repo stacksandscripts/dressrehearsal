@@ -17,11 +17,13 @@ These are proposals, not settled choices. Everything below assumes the recommend
 
 Updaters change the live app, then restore the old container if the new one won't start. If the new version already changed the database, the old version may no longer be able to read it. Dress Rehearsal runs the update on a copy first, so that failure happens somewhere harmless.
 
-It is for self-hosters running Docker Compose on one machine.
+It is for anyone running Docker Compose on a single Linux server, at home or in the cloud. A rented cloud server works the same as a machine at home.
+
+An app that keeps its data in a managed database, such as Amazon RDS, gets "can't tell" in version one, because the isolated copy cannot reach it. Restoring a snapshot into a temporary database could be a later addition, but it needs cloud credentials and costs money on each run.
 
 **Goals:** catch updates that would break the stack, without touching the live one, and explain the result plainly.
 
-**Not in version one:** dashboard, multiple hosts, Kubernetes, Swarm, databases other than Postgres and SQLite, scheduling, backups, rollback.
+**Not in version one:** dashboard, multiple hosts, Kubernetes, Swarm, databases other than Postgres and SQLite, managed databases, scheduling, backups, rollback.
 
 **It has failed as a project if** it says "safe" about an update that then breaks for a reason it could have seen.
 
@@ -250,7 +252,7 @@ There is a small gap: freshdock may fetch a newer image than the one rehearsed. 
 **How to make the copy:**
 
 - **Copy through each database's own tools (proposed).** Works on any disk and never pauses the live stack. Each database needs its own support.
-- **Filesystem snapshots (ZFS, Btrfs, LVM).** Instant and covers every database, but most self-hosters don't have them. A good later addition.
+- **Filesystem snapshots (ZFS, Btrfs, LVM).** Instant and covers every database, but many servers don't have them. A good later addition.
 - **Stop the stack, copy, restart.** Simplest and works with everything, but causes downtime and breaks the rule against changing the live stack.
 
 ## Building and testing it
@@ -281,7 +283,7 @@ To settle during step 2: the oldest Docker version with `isolated` gateway mode.
 ## Before public release
 
 - Recheck GitHub for competing tools.
-- Ask self-hosters, for example on r/selfhosted, whether they would use it.
+- Ask people who run Compose servers, for example on r/selfhosted, whether they would use it.
 - Check domains, Docker Hub, Homebrew and trademarks for the name.
 - Choose a licence.
 - Run it on real updates for one to two weeks.
