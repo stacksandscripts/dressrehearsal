@@ -712,7 +712,7 @@ volumes: {data: {}}
 	expect(t, project, exitFailed, "(status 500); if a separate command migrates its data, name that under migrate in rehearse.yml")
 
 	write(t, extra, "timeout: 15s\nmigrate: {service: tool}\n")
-	expect(t, project, exitSafe, "tool migrates the data", "✓ the migration ran on the copy", "SAFE")
+	expect(t, project, exitSafe, "the migration command of tool runs", "✓ the migration ran on the copy", "SAFE")
 	write(t, extra, "timeout: 15s\nmigrate: {service: tool, command: [sh, -c, 'a=4; exit $a']}\n")
 	expect(t, project, exitFailed, "✗ the migration ran on the copy", "the migration command stopped with error code 4")
 	if v := version(); v != "1" {

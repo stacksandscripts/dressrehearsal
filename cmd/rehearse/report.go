@@ -99,7 +99,7 @@ func (r *report) found(changes []stack.Change, s *stack.Settings, unset []string
 	w.Flush()
 	if s.Migrate != nil {
 		r.Migration = s.Migrate.Service
-		fmt.Fprintf(r.progress, "\nBefore the updated app starts, %s migrates the data (%s).\n", r.Migration, stack.SettingsFile)
+		fmt.Fprintf(r.progress, "\nBefore the updated app starts, the migration command of %s runs (%s).\n", r.Migration, stack.SettingsFile)
 	}
 	if len(unset) > 0 {
 		note := "the Compose file uses variables that aren't set here: " + strings.Join(unset, ", ")
