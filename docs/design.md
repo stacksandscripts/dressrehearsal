@@ -100,7 +100,11 @@ The live volumes are mounted **read-only** in a short-lived helper container tha
 
 ### Postgres
 
-Use `pg_basebackup`, run inside the live database container and streamed out to the new volume. It produces a consistent copy of the running server's files and leaves no files behind.
+Use `pg_basebackup`, Postgres's own tool for copying a running server's files. It gives a consistent copy, even while the app is writing.
+
+It runs in a temporary container made from the live database's own image, which shares the live container's network so it can connect. Nothing runs inside the live container, where it could be left behind if the tool were killed. The login comes from the live container's `POSTGRES_USER` and `POSTGRES_PASSWORD`, and the password is passed through a pipe so that it doesn't appear in the list of running commands.
+
+A running server leaves a note in its data folder with its path and port. The tool uses that to find the right container, then checks that the copy has the same database ID as the live files. A data folder without that note, such as one left over from an upgrade, isn't in use and is copied as ordinary files.
 
 **Why not `pg_dump`?** It would create a false "safe". A dump loads happily into a newer major version, but the live data directory does not. Tested with a Postgres 16 database updated to 17:
 
@@ -110,7 +114,7 @@ Use `pg_basebackup`, run inside the live database container and streamed out to 
 | `pg_basebackup` | `database files are incompatible with server`. **What the live stack would do.** |
 
 - It needs a database user with replication rights. The official image's default user has them. If the copy fails, the result is "can't tell"; the tool never falls back to `pg_dump`.
-- It is not completely invisible: Postgres does a checkpoint and some extra reading. It does not change user data.
+- It is not completely invisible: Postgres writes its pending changes to disk (a checkpoint) and does some extra reading. It does not change user data.
 - Extra tablespaces are not supported in version one.
 
 ### SQLite

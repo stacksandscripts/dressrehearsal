@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -26,6 +27,23 @@ func (s Source) String() string {
 	return s.Path
 }
 
+// Container is a live container whose data is to be copied.
+type Container struct {
+	ID      string
+	Image   string
+	Running bool
+	Mounts  []Mount
+
+	// The login that Postgres was set up with, if it was given one.
+	PostgresUser, PostgresPassword string
+}
+
+// Mount says where a container sees a source.
+type Mount struct {
+	Source      Source
+	Destination string
+}
+
 // Copied says where the copy of a source ended up.
 type Copied struct {
 	Volume  string // Docker volume that holds it
@@ -48,11 +66,17 @@ const (
 	minimumFree = 5 << 30
 )
 
-// Copy copies the sources into new volumes. The live data is mounted read-only,
-// in containers without a network. Nothing is copied unless all of it can be,
-// and there is room for it.
-func (r *Run) Copy(ctx context.Context, sources []Source) (*Copies, error) {
+// Copy copies everything the containers store into new volumes. The live data is
+// mounted read-only. Nothing is copied unless all of it can be, and there is room
+// for it.
+func (r *Run) Copy(ctx context.Context, containers []Container) (*Copies, error) {
 	result := &Copies{Where: map[Source]Copied{}}
+	var sources []Source
+	for _, c := range containers {
+		for _, m := range c.Mounts {
+			sources = append(sources, m.Source)
+		}
+	}
 	groups, err := group(sources, result.Where)
 	if err != nil {
 		return nil, err
@@ -60,6 +84,7 @@ func (r *Run) Copy(ctx context.Context, sources []Source) (*Copies, error) {
 
 	var problems []error
 	var free, total int64
+	reports := map[Source]copier.Report{}
 	for i, s := range groups {
 		if s.Volume != "" {
 			// Mounting a volume that doesn't exist would create it.
@@ -83,6 +108,12 @@ func (r *Run) Copy(ctx context.Context, sources []Source) (*Copies, error) {
 		for _, p := range report.Problems {
 			problems = append(problems, fmt.Errorf("%s %s", s, p))
 		}
+		for _, pg := range report.Postgres {
+			if len(serving(containers, s, pg)) == 0 {
+				problems = append(problems, fmt.Errorf("%s holds a Postgres database that is in use, but not by a running container of this stack", s))
+			}
+		}
+		reports[s] = report
 		result.Bytes += report.Bytes
 		free, total = report.DiskFree, report.DiskTotal
 	}
@@ -94,9 +125,27 @@ func (r *Run) Copy(ctx context.Context, sources []Source) (*Copies, error) {
 			return nil, err
 		}
 	}
+	// Databases come first, so that files they refer to are there when those are
+	// copied afterwards.
+	slices.SortStableFunc(groups, func(a, b Source) int {
+		return cmp.Compare(kind(reports[a]), kind(reports[b]))
+	})
 	for _, s := range groups {
-		if _, err := r.onData(ctx, cmdCopy, s, result.Where[s].Volume); err != nil {
+		volume := result.Where[s].Volume
+		var served []string
+		for _, pg := range reports[s].Postgres {
+			served = append(served, pg.Folder)
+		}
+		if _, err := r.onData(ctx, cmdCopy, s, volume, served...); err != nil {
 			return nil, err
+		}
+		for _, pg := range reports[s].Postgres {
+			if err := r.copyPostgres(ctx, serving(containers, s, pg), pg, volume); err != nil {
+				return nil, fmt.Errorf("%s: %w", s, err)
+			}
+			if _, err := r.onData(ctx, cmdSame, s, volume, pg.Folder); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Sources that sit inside another one share its copy.
@@ -110,6 +159,16 @@ func (r *Run) Copy(ctx context.Context, sources []Source) (*Copies, error) {
 		}
 	}
 	return result, nil
+}
+
+func kind(r copier.Report) int {
+	switch {
+	case len(r.Postgres) > 0:
+		return 0
+	case len(r.Databases) > 0:
+		return 1
+	}
+	return 2
 }
 
 // group picks out the sources that need a copy of their own, and records what is
@@ -191,7 +250,7 @@ type helperResult struct {
 	Error  string
 }
 
-func (r *Run) onData(ctx context.Context, command string, s Source, volume string) (copier.Report, error) {
+func (r *Run) onData(ctx context.Context, command string, s Source, volume string, args ...string) (copier.Report, error) {
 	live := []string{"type=bind", "src=" + s.Path, "dst=" + liveDir, "readonly"}
 	if s.Volume != "" {
 		live = []string{"type=volume", "src=" + s.Volume, "dst=" + liveDir, "readonly", "volume-nocopy"}
@@ -205,7 +264,7 @@ func (r *Run) onData(ctx context.Context, command string, s Source, volume strin
 		"--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "FSETID",
 		"--memory", "1g", "--cpu-shares", "128",
 	}
-	out, stderr, err := r.d.Run(ctx, r.container("none", flags, command)...)
+	out, stderr, err := r.d.Run(ctx, r.container("none", flags, append([]string{command}, args...)...)...)
 	var res helperResult
 	if json.Unmarshal(out, &res) != nil {
 		if err == nil {

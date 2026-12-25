@@ -4,7 +4,7 @@ Try the update before it goes live.
 
 `rehearse <stack>` will test a Docker Compose update on a copy of the stack and its data before the live stack is touched. It is for anyone running Docker Compose on a single Linux server, at home or in the cloud.
 
-**Early development.** So far it finds the update, says whether the stack can be rehearsed, and copies its files and SQLite databases into a place that is cut off from the network. Postgres comes next. It does not run the rehearsal yet. [The design](docs/design.md) explains where it is going.
+**Early development.** So far it finds the update, says whether the stack can be rehearsed, and copies its files, SQLite databases and Postgres databases into a place that is cut off from the network. Starting the copy and trying the update on it comes next. It does not run the rehearsal yet. [The design](docs/design.md) explains where it is going.
 
 ## Try it
 
