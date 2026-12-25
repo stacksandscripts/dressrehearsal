@@ -44,5 +44,5 @@ checks:
 ```
 go test ./...
 # These use the Docker on this machine:
-CGO_ENABLED=0 go test -tags integration -p 1 ./cmd/... ./internal/sandbox/
+CGO_ENABLED=0 go test -tags integration -timeout 20m -p 1 ./cmd/... ./internal/sandbox/
 ```
