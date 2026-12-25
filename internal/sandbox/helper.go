@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stacksandscripts/dressrehearsal/internal/copier"
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
 )
 
@@ -22,6 +23,8 @@ const (
 	cmdListen = "__listen"
 	cmdProbe  = "__probe"
 	cmdReap   = "__reap"
+	cmdScan   = "__scan"
+	cmdCopy   = "__copy"
 )
 
 const (
@@ -53,6 +56,21 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 		return 1, true
 	case cmdProbe:
 		if json.NewEncoder(stdout).Encode(probe(args[1:])) != nil {
+			return 1, true
+		}
+		return 0, true
+	case cmdScan, cmdCopy:
+		var res helperResult
+		var err error
+		if args[0] == cmdScan {
+			res.Report, err = copier.Scan(liveDir, copyDir)
+		} else {
+			err = copier.Copy(liveDir, copyDir)
+		}
+		if err != nil {
+			res.Error = err.Error()
+		}
+		if json.NewEncoder(stdout).Encode(res) != nil {
 			return 1, true
 		}
 		return 0, true

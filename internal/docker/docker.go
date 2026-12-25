@@ -38,8 +38,12 @@ func (c CLI) Run(ctx context.Context, args ...string) ([]byte, []byte, error) {
 
 // RunInput implements Runner.
 func (CLI) RunInput(ctx context.Context, stdin io.Reader, args ...string) ([]byte, []byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
+	// Containers run for as long as their work takes, such as copying data.
+	if args[0] != "run" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, commandTimeout)
+		defer cancel()
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "docker", args...)

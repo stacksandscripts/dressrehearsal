@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
 	"github.com/stacksandscripts/dressrehearsal/internal/sandbox"
@@ -35,8 +36,8 @@ Try the update before it goes live.
 running stack.
 
 This early version finds the update, checks that the stack can be rehearsed, and
-tests that a copy would be cut off from the network. It doesn't run the
-rehearsal yet, and it never touches the live stack.
+copies its data into an isolated place. It doesn't run the rehearsal yet, and it
+never touches the live stack.
 
 --cleanup removes anything left by a run that was interrupted.
 
@@ -117,7 +118,7 @@ func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (in
 	if !slices.ContainsFunc(changes, stack.Change.Changed) {
 		return exitCantTell, nil
 	}
-	if err := isolate(ctx, d, cfg, out); err != nil {
+	if err := prepare(ctx, d, project, cfg, out); err != nil {
 		return 0, err
 	}
 	fmt.Fprintln(out, "\nCAN'T TELL: there is an update, but this version can't run the rehearsal yet.")
@@ -125,9 +126,9 @@ func check(ctx context.Context, d docker.Runner, name string, out io.Writer) (in
 	return exitCantTell, nil
 }
 
-// isolate builds the networks a copy would use, proves nothing can get out of
-// them, and removes them again.
-func isolate(ctx context.Context, d docker.Runner, cfg *stack.Config, out io.Writer) (err error) {
+// prepare builds the networks for a copy, proves nothing can get out of them,
+// copies the stack's data, and removes it all again.
+func prepare(ctx context.Context, d docker.Runner, p *stack.Project, cfg *stack.Config, out io.Writer) (err error) {
 	if _, _, err := sandbox.Sweep(ctx, d); err != nil {
 		return err
 	}
@@ -145,8 +146,33 @@ func isolate(ctx context.Context, d docker.Runner, cfg *stack.Config, out io.Wri
 	if _, err := run.Networks(ctx, cfg.Networks); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "  ✓ a copy would be cut off from the network")
+	fmt.Fprintln(out, "  ✓ the copy is cut off from the network")
+
+	started := time.Now()
+	copies, err := run.Copy(ctx, sources(p))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "  ✓ copied data (%s in %s)\n", sandbox.Size(copies.Bytes), time.Since(started).Round(time.Second))
 	return nil
+}
+
+// sources lists the storage the live containers use. It comes from the
+// containers, not the Compose file, so it includes volumes that only the images
+// ask for.
+func sources(p *stack.Project) []sandbox.Source {
+	var all []sandbox.Source
+	for _, c := range p.Containers {
+		for _, m := range c.Mounts {
+			switch m.Type {
+			case "volume":
+				all = append(all, sandbox.Source{Volume: m.Name})
+			case "bind":
+				all = append(all, sandbox.Source{Path: m.Source})
+			}
+		}
+	}
+	return all
 }
 
 func sweep(ctx context.Context, d docker.Runner, out io.Writer) int {

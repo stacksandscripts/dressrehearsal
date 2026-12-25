@@ -142,9 +142,9 @@ volumes: {data: {}}
 
 	publish(t, ref+":1", "two")
 	expect(t, project, exitCantTell, "sha256:", " -> ", "there is an update",
-		"cut off from the network", "cleaned up")
+		"cut off from the network", "copied data", "cleaned up")
 
-	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, 900 * time.Millisecond} {
+	for _, delay := range []time.Duration{0, 200 * time.Millisecond, 500 * time.Millisecond, 900 * time.Millisecond, 1800 * time.Millisecond} {
 		interrupt(t, syscall.SIGINT, delay)
 		interrupt(t, syscall.SIGKILL, delay)
 	}
@@ -158,6 +158,11 @@ volumes: {data: {}}
 
 	compose("1", "    privileged: true\n")
 	expect(t, project, exitCantTell, "can't be rehearsed safely", "app: runs as privileged")
+
+	// Data that can't be copied yet stops the run, and still leaves nothing behind.
+	dockerCmd(t, "compose", "-p", project, "exec", "app", "touch", "/data/dump.rdb")
+	compose("2", "")
+	expect(t, project, exitCantTell, "holds a Redis database")
 
 	compose("missing", "")
 	expect(t, project, exitCantTell, "couldn't look up")
