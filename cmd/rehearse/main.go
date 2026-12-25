@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/stacksandscripts/dressrehearsal/internal/docker"
 	"github.com/stacksandscripts/dressrehearsal/internal/rehearsal"
@@ -23,12 +25,13 @@ import (
 
 // Exit codes. Callers such as updaters rely on these: only 0 means go ahead.
 const (
-	exitSafe     = 0
-	exitFailed   = 1
-	exitCantTell = 2
+	exitSafe        = 0
+	exitFailed      = 1
+	exitCantTell    = 2
+	exitApplyFailed = 3
 )
 
-const usage = `Usage: rehearse <stack> [--json]
+const usage = `Usage: rehearse <stack> [--apply] [--json]
        rehearse --cleanup
 
 Try the update before it goes live.
@@ -37,13 +40,18 @@ Try the update before it goes live.
 running stack.
 
 It copies the stack and its data into an isolated place, runs the current version
-there, then the update, and says whether that worked. The live stack is never
-touched. Exceptions and extra checks go in rehearse.yml, beside the Compose file.
+there, then the update, and says whether that worked. Exceptions and extra checks
+go in rehearse.yml, beside the Compose file.
 
+The live stack is only touched if you say so. In a terminal, a safe result offers
+to apply the update.
+
+--apply applies the update without asking, if the result is safe.
 --json prints the result as JSON, and progress on standard error.
 --cleanup removes anything left by a run that was interrupted.
 
-Exit codes: 0 safe, nothing to update or cleaned up; 1 failed; 2 can't tell.
+Exit codes: 0 safe, nothing to update or cleaned up; 1 failed; 2 can't tell;
+3 safe, but applying the update didn't work.
 `
 
 func main() {
@@ -51,23 +59,35 @@ func main() {
 		os.Exit(code)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	code := run(ctx, docker.CLI{}, os.Args[1:], os.Stdout, os.Stderr)
+	var answers io.Reader
+	if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
+		answers = os.Stdin
+	}
+	code := run(ctx, docker.CLI{}, os.Args[1:], answers, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
 
-func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.Writer) int {
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// run is the whole program. answers is where a person can answer questions, or
+// nil if there is nobody to ask.
+func run(ctx context.Context, d docker.Runner, args []string, answers io.Reader, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("rehearse", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { fmt.Fprint(stderr, usage) }
 	cleanup := flags.Bool("cleanup", false, "")
 	asJSON := flags.Bool("json", false, "")
+	apply := flags.Bool("apply", false, "")
 	// Flags may also come after the name of the stack.
 	if err := flags.Parse(flagsFirst(args)); err != nil {
 		// Asking for help isn't a "safe" result, so even this doesn't exit 0.
 		return exitCantTell
 	}
-	if *cleanup && !*asJSON && flags.NArg() == 0 {
+	if *cleanup && !*asJSON && !*apply && flags.NArg() == 0 {
 		return sweep(ctx, d, stdout)
 	}
 	if *cleanup || flags.NArg() != 1 {
@@ -79,12 +99,28 @@ func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.
 	if *asJSON {
 		r.progress = stderr
 	}
-	redactor, err := check(ctx, d, flags.Arg(0), r)
+	var decide func() bool
+	switch {
+	case *apply && *asJSON:
+		decide = func() bool { return true }
+	case *apply:
+		decide = func() bool {
+			r.writeResult(stdout)
+			fmt.Fprintln(stdout, "\nApplying it to the live stack. This can't be interrupted.")
+			return true
+		}
+	case answers != nil && !*asJSON:
+		decide = func() bool {
+			r.writeResult(stdout)
+			return confirm(ctx, answers, stdout)
+		}
+	}
+	redactor, err := check(ctx, d, flags.Arg(0), r, decide)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			err = errors.New("interrupted")
 		}
-		r.Result = resultCantTell
+		r.Result, r.shown = resultCantTell, false
 		r.Reasons = append(r.Reasons, strings.Split(err.Error(), "\n")...)
 	}
 	r.finish(redactor)
@@ -94,14 +130,36 @@ func run(ctx context.Context, d docker.Runner, args []string, stdout, stderr io.
 			return exitCantTell
 		}
 	} else {
-		r.writeResult(stdout)
+		if !r.shown {
+			r.writeResult(stdout)
+		}
+		r.writeApplied(stdout)
 	}
 	return r.ExitCode
 }
 
+// confirm asks whether to apply the update. Anything but a clear yes means no.
+func confirm(ctx context.Context, answers io.Reader, out io.Writer) bool {
+	fmt.Fprint(out, "\nApply this update to the live stack now? There is no automatic way back, so\nmake sure you have a backup. [y/N] ")
+	line := make(chan string, 1)
+	go func() {
+		text, _ := bufio.NewReader(answers).ReadString('\n')
+		line <- text
+	}()
+	select {
+	case <-ctx.Done():
+		fmt.Fprintln(out)
+		return false
+	case text := <-line:
+		text = strings.ToLower(strings.TrimSpace(text))
+		return text == "y" || text == "yes"
+	}
+}
+
 // check fills in the report. An error means "can't tell". The redactor is nil if
-// it failed before any secret was read.
-func check(ctx context.Context, d docker.Runner, name string, r *report) (*stack.Redactor, error) {
+// it failed before any secret was read. decide is asked whether to apply a safe
+// update, and may be nil.
+func check(ctx context.Context, d docker.Runner, name string, r *report, decide func() bool) (*stack.Redactor, error) {
 	host, err := stack.ReadHost(ctx, d)
 	if err != nil {
 		return nil, err
@@ -143,9 +201,19 @@ func check(ctx context.Context, d docker.Runner, name string, r *report) (*stack
 		}
 		return redactor, nil
 	}
-	outcome, err := rehearsal.Run(ctx, d, rehearsal.Input{
+	in := rehearsal.Input{
 		Project: project, Config: cfg, Settings: settings, Changes: changes, Redactor: redactor, Step: r.step,
-	})
+	}
+	if decide != nil {
+		in.Apply = func(o rehearsal.Outcome) bool {
+			r.rehearsed(o)
+			r.finish(redactor)
+			yes := decide()
+			r.lastStep = time.Now()
+			return yes
+		}
+	}
+	outcome, err := rehearsal.Run(ctx, d, in)
 	r.rehearsed(outcome)
 	return redactor, err
 }

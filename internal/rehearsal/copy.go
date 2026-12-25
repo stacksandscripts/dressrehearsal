@@ -17,12 +17,14 @@ import (
 const (
 	labelProject = "com.docker.compose.project"
 	labelService = "com.docker.compose.service"
+	labelOneOff  = "com.docker.compose.oneoff"
 )
 
 // container is what Docker says about one container of the copy.
 type container struct {
 	ID           string `json:"Id"`
 	Name         string
+	Image        string // the exact image it runs
 	RestartCount int
 	State        struct {
 		Status    string
@@ -64,9 +66,13 @@ func (c container) service() string { return c.Config.Labels[labelService] }
 
 // containers lists the copy's containers.
 func (r *rehearsal) containers(ctx context.Context) ([]container, error) {
-	out, stderr, err := r.d.Run(ctx, "ps", "--all", "--quiet", "--no-trunc", "--filter", "label="+labelProject+"="+r.run.Project())
+	return r.projectContainers(ctx, r.run.Project())
+}
+
+func (r *rehearsal) projectContainers(ctx context.Context, project string) ([]container, error) {
+	out, stderr, err := r.d.Run(ctx, "ps", "--all", "--quiet", "--no-trunc", "--filter", "label="+labelProject+"="+project)
 	if err != nil {
-		return nil, docker.Error("couldn't list the copy's containers", err, stderr)
+		return nil, docker.Error("couldn't list the containers", err, stderr)
 	}
 	ids := strings.Fields(string(out))
 	if len(ids) == 0 {
@@ -74,13 +80,14 @@ func (r *rehearsal) containers(ctx context.Context) ([]container, error) {
 	}
 	out, _, err = r.d.Run(ctx, append([]string{"container", "inspect"}, ids...)...)
 	if err != nil {
-		return nil, errors.New("couldn't read the copy's containers")
+		return nil, errors.New("couldn't read the containers")
 	}
 	var all []container
 	if json.Unmarshal(out, &all) != nil {
-		return nil, errors.New("couldn't understand Docker's description of the copy")
+		return nil, errors.New("couldn't understand Docker's description of the containers")
 	}
-	return all, nil
+	// Containers from "docker compose run" aren't part of the stack.
+	return slices.DeleteFunc(all, func(c container) bool { return strings.EqualFold(c.Config.Labels[labelOneOff], "true") }), nil
 }
 
 // compose runs a Compose command on the copy. Compose can quote the file in its
@@ -219,13 +226,30 @@ func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]pro
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	return r.hold(ctx, limited, target{
+		containers: r.containers,
+		webChecks:  func(ctx context.Context, _ []container) ([]problem, error) { return r.webChecks(ctx, updated) },
+		updated:    updated,
+	}, upErr)
+}
+
+// target is a set of containers to check: the copy's or the live stack's.
+type target struct {
+	containers func(context.Context) ([]container, error)
+	webChecks  func(context.Context, []container) ([]problem, error)
+	updated    bool
+}
+
+// hold waits until everything has worked for long enough, or limited runs out.
+// upErr is the error from Compose, if it couldn't start everything.
+func (r *rehearsal) hold(ctx, limited context.Context, t target, upErr error) ([]problem, error) {
 	if upErr != nil && limited.Err() == nil {
 		// Compose stops when a service that others wait for doesn't get going.
-		all, err := r.containers(ctx)
+		all, err := t.containers(ctx)
 		if err != nil {
 			return nil, err
 		}
-		_, problems, _ := r.look(all, updated, nil)
+		_, problems, _ := r.look(all, t.updated, nil)
 		if !slices.ContainsFunc(problems, func(p problem) bool { return p.broken }) {
 			problems = append(problems, problem{text: "Compose couldn't start every service"})
 		}
@@ -236,16 +260,16 @@ func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]pro
 	var goodSince time.Time
 	previous := ""
 	for {
-		all, err := r.containers(ctx)
+		all, err := t.containers(ctx)
 		if err != nil {
 			return nil, err
 		}
-		final, problems, state := r.look(all, updated, w)
+		final, problems, state := r.look(all, t.updated, w)
 		if final {
 			return problems, nil
 		}
 		if len(problems) == 0 {
-			if problems, err = r.webChecks(ctx, updated); err != nil {
+			if problems, err = t.webChecks(ctx, all); err != nil {
 				return nil, err
 			}
 		}
@@ -305,7 +329,7 @@ func (r *rehearsal) look(all []container, updated bool, w *watch) (final bool, p
 		}
 		switch {
 		case c.State.OOMKilled:
-			add(true, false, "ran out of memory in the copy")
+			add(true, false, "ran out of memory")
 		case c.State.Status == "exited" && c.State.ExitCode == 0:
 			if !r.oneShot(s) {
 				add(true, false, "stopped by itself without an error")

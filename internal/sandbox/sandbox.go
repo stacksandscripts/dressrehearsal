@@ -132,6 +132,26 @@ func (r *Run) CheckRoom(ctx context.Context) error {
 	return enoughRoom(0, res.Report.DiskFree, res.Report.DiskTotal)
 }
 
+// CloseCopy removes the copy, but keeps the images until Close.
+func (r *Run) CloseCopy(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	return removeSome(ctx, r.d, r.ID, true)
+}
+
+// KeepDownloads makes every later clean-up leave the downloaded images alone,
+// because the live stack is about to use them.
+func (r *Run) KeepDownloads(ctx context.Context) error {
+	notes, err := imageNotes(ctx, r.d, r.ID)
+	if err != nil || len(notes) == 0 {
+		return err
+	}
+	if _, stderr, err := r.d.Run(ctx, append([]string{"volume", "rm"}, notes...)...); err != nil {
+		return docker.Error("couldn't keep the downloaded images", err, stderr)
+	}
+	return nil
+}
+
 // Close removes everything the run created. It works even if ctx is cancelled.
 func (r *Run) Close(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)

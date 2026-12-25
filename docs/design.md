@@ -67,11 +67,11 @@ FAILED: this update would probably break nextcloud.
 | 0 | Safe (and applied, if asked) |
 | 1 | Failed |
 | 2 | Can't tell, including any error in the tool itself |
-| 3 | Rehearsal was safe, but applying it to the live stack failed |
+| 3 | Rehearsal was safe, but the update wasn't applied, or the live stack has a problem since |
 
 `--cleanup` is a flag so that a stack can have any name.
 
-The JSON report has a `version`, a `result` (`safe`, `failed`, `cant_tell` or `nothing_to_update`), the `exit_code`, and lists of `reasons`, `not_tested`, `services`, `notes` and `copied`. Within a version, fields are only added.
+The JSON report has a `version`, a `result` (`safe`, `failed`, `cant_tell` or `nothing_to_update`), the `exit_code`, whether it was `applied`, and lists of `reasons`, `apply_problems`, `not_tested`, `services`, `notes` and `copied`. Within a version, fields are only added.
 
 ## What counts as "the update"
 
@@ -237,11 +237,15 @@ In particular, these are "can't tell":
 
 ## Applying
 
-Before touching the live stack, confirm that its running images and Compose file are the same as when the rehearsal started. If not, stop.
+Applying starts after the copy is gone, so the two never run at the same time. The downloaded images are kept until then.
 
-Then point the local tags at the **rehearsed** digests and run `docker compose up -d --pull never`. Compose picks up the re-pointed tag and replaces the container (tested), so the user gets exactly what was rehearsed even if a newer image has come out since.
+Before touching the live stack, confirm that its containers and resolved Compose configuration are the same as when the rehearsal started. If not, stop. The contents of mounted files aren't compared. A service that was rebuilt on this machine since it was started also stops it, because that build wasn't rehearsed.
 
-Afterwards, run the same health checks on the live stack and report. There is no automatic rollback in version one, because restoring an old image over a migrated database is the problem this tool exists to avoid. The prompt reminds the user to have a backup.
+Then point the local tags at the **rehearsed** digests and run `docker compose up -d --pull never` for the services that were rehearsed, so optional ones stay off. Compose picks up the re-pointed tag and replaces the container (tested), so the user gets exactly what was rehearsed even if a newer image has come out since.
+
+This step ignores Ctrl+C, because stopping half-way could leave the stack down.
+
+Afterwards, run the same checks on the live stack, confirm that it runs the rehearsed images, and report. The web checks run from a temporary container beside the service. There is no automatic rollback in version one, because restoring an old image over a migrated database is the problem this tool exists to avoid. The prompt reminds the user to have a backup.
 
 ## Cleaning up
 

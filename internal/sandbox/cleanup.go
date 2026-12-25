@@ -28,6 +28,11 @@ var kinds = []struct {
 // It keeps going until two looks in a row find nothing, because Docker may still
 // be finishing a request from a command that was killed.
 func remove(ctx context.Context, d docker.Runner, id string) error {
+	return removeSome(ctx, d, id, false)
+}
+
+// removeSome can leave the images of a run, and the notes about them, for later.
+func removeSome(ctx context.Context, d docker.Runner, id string, keepImages bool) error {
 	if !validID(id) {
 		return errors.New("refusing to clean up without a valid run ID")
 	}
@@ -37,6 +42,9 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 	for range 20 {
 		left, lastErr = nil, nil
 		for _, k := range kinds {
+			if keepImages && strings.HasSuffix(k.name, "images") {
+				continue
+			}
 			if k.list == nil {
 				if err := removeDownloads(ctx, d, id); err != nil {
 					return err
@@ -48,6 +56,13 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 				return docker.Error("couldn't list what to clean up", err, stderr)
 			}
 			ids := slices.Compact(slices.Sorted(slices.Values(strings.Fields(string(out)))))
+			if keepImages && k.name == "volumes" {
+				notes, err := imageNotes(ctx, d, id)
+				if err != nil {
+					return err
+				}
+				ids = slices.DeleteFunc(ids, func(v string) bool { return slices.Contains(notes, v) })
+			}
 			if len(ids) == 0 {
 				continue
 			}
@@ -83,6 +98,15 @@ func removeDownloads(ctx context.Context, d docker.Runner, id string) error {
 		d.Run(ctx, "rmi", ref)
 	}
 	return nil
+}
+
+// imageNotes lists the volumes that note which images the run downloaded.
+func imageNotes(ctx context.Context, d docker.Runner, id string) ([]string, error) {
+	out, stderr, err := d.Run(ctx, "volume", "ls", "--quiet", "--filter", "label="+labelRun+"="+id, "--filter", "label="+labelImage)
+	if err != nil {
+		return nil, docker.Error("couldn't list what to clean up", err, stderr)
+	}
+	return strings.Fields(string(out)), nil
 }
 
 // Sweep removes what earlier runs left behind when they were killed or the

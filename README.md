@@ -2,9 +2,9 @@
 
 Try the update before it goes live.
 
-`rehearse <stack>` will test a Docker Compose update on a copy of the stack and its data before the live stack is touched. It is for anyone running Docker Compose on a single Linux server, at home or in the cloud.
+`rehearse <stack>` tests a Docker Compose update on a copy of the stack and its data before the live stack is touched. It is for anyone running Docker Compose on a single Linux server, at home or in the cloud.
 
-**Early development.** It copies the stack's files, SQLite databases and Postgres databases into a place that is cut off from the network, runs the current version there, then the update, and says whether that worked. Applying the update comes next. [The design](docs/design.md) explains where it is going.
+**Early development.** It copies the stack's files, SQLite databases and Postgres databases into a place that is cut off from the network, runs the current version there, then the update, and says whether that worked. If it did, it can apply the update. It has only been used on test stacks so far, so keep backups. [The design](docs/design.md) explains where it is going.
 
 ## Try it
 
@@ -15,13 +15,16 @@ CGO_ENABLED=0 go build ./cmd/rehearse
 ./rehearse <stack>
 ```
 
-`<stack>` is a name from `docker compose ls`, or a path to the Compose file of a running stack. Your live stack is never changed. If there is an update, the tool copies the stack's data into temporary volumes, then removes them again. It stops first if that would leave the disk less than a tenth, or 5 GB, free. If a run is cut short by a power failure, `./rehearse --cleanup` removes what it left.
+`<stack>` is a name from `docker compose ls`, or a path to the Compose file of a running stack. Your live stack is only changed if you say so: after a "safe" result in a terminal, it asks whether to apply the update, and `--apply` does that without asking. It applies exactly the images that were rehearsed, then checks the live stack. There is no automatic way back.
+
+If there is an update, the tool copies the stack's data into temporary volumes, then removes them again. It stops first if that would leave the disk less than a tenth, or 5 GB, free. If a run is cut short by a power failure, `./rehearse --cleanup` removes what it left.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Safe, nothing to update, or `--cleanup` succeeded |
 | 1 | Failed: the current version worked on the copy, and the update didn't |
 | 2 | Can't tell, and why |
+| 3 | Safe, but the update wasn't applied, or the live stack has a problem since |
 
 If the result isn't "safe", the copy's logs are saved in `~/.local/state/dressrehearsal`. Known secrets are blanked out, but read them before you share them. `--json` prints the report as JSON.
 

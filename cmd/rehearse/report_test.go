@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -79,5 +80,43 @@ func TestJSONReport(t *testing.T) {
 func TestFlagsInAnyOrder(t *testing.T) {
 	if got := strings.Join(flagsFirst([]string{"shop", "--json"}), " "); got != "--json shop" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestConfirm(t *testing.T) {
+	for answer, want := range map[string]bool{"y\n": true, " YES \n": true, "\n": false, "": false, "n\n": false, "yep\n": false} {
+		if got := confirm(t.Context(), strings.NewReader(answer), io.Discard); got != want {
+			t.Errorf("%q: %v", answer, got)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	never, _ := io.Pipe()
+	if confirm(ctx, never, io.Discard) {
+		t.Error("an interrupted question counted as a yes")
+	}
+}
+
+func TestAppliedReport(t *testing.T) {
+	for _, tc := range []struct {
+		apply *rehearsal.Applied
+		code  int
+		want  string
+	}{
+		{nil, exitSafe, ""},
+		{&rehearsal.Applied{Touched: true}, exitSafe, "APPLIED: shop"},
+		{&rehearsal.Applied{Touched: true, Problems: []string{"x"}}, exitApplyFailed, "APPLIED, BUT shop"},
+		{&rehearsal.Applied{Problems: []string{"x"}}, exitApplyFailed, "NOT APPLIED"},
+	} {
+		r := newReport("shop", io.Discard)
+		// Once for the question, and again with the answer's outcome.
+		r.rehearsed(rehearsal.Outcome{Verdict: rehearsal.Safe, NotTested: []string{"a"}})
+		r.rehearsed(rehearsal.Outcome{Verdict: rehearsal.Safe, NotTested: []string{"a"}, Apply: tc.apply})
+		r.finish(nil)
+		var out bytes.Buffer
+		r.writeApplied(&out)
+		if r.ExitCode != tc.code || !strings.Contains(out.String(), tc.want) || len(r.NotTested) != 1 {
+			t.Errorf("%+v: exit code %d, %q, %v", tc.apply, r.ExitCode, &out, r.NotTested)
+		}
 	}
 }
