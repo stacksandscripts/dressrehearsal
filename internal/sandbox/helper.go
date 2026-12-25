@@ -29,6 +29,7 @@ const (
 	cmdTables  = "__tables"
 	cmdSpecial = "__special_files"
 	cmdGet     = "__get"
+	cmdPages   = "__pages"
 	cmdRoom    = "__room"
 )
 
@@ -64,7 +65,7 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 			return 1, true
 		}
 		return 0, true
-	case cmdScan, cmdCopy, cmdSame, cmdTables, cmdSpecial, cmdGet, cmdRoom:
+	case cmdScan, cmdCopy, cmdSame, cmdTables, cmdSpecial, cmdGet, cmdPages, cmdRoom:
 		var res helperResult
 		var err error
 		switch args[0] {
@@ -89,6 +90,11 @@ func Internal(args []string, stdin io.Reader, stdout io.Writer) (code int, handl
 			var get Get
 			if err = decode(args, &get); err == nil {
 				err = get.do()
+			}
+		case cmdPages:
+			var addresses []string
+			if err = decode(args, &addresses); err == nil {
+				res.Pages = pageStatuses(addresses)
 			}
 		case cmdRoom:
 			res.Report.DiskFree, res.Report.DiskTotal, err = copier.Room(copyDir)

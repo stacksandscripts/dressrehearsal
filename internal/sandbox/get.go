@@ -24,16 +24,20 @@ type Get struct {
 
 const largestPage = 10 << 20
 
-// do makes the request. Its errors never include the page, which could hold
-// something private.
-func (g Get) do() error {
-	client := http.Client{
-		Timeout: 15 * time.Second,
+func webClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
 		// A redirect usually leads to the public address, which can't be reached.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		// Nobody else is on this network, and certificates are often self-signed.
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
 	}
+}
+
+// do makes the request. Its errors never include the page, which could hold
+// something private.
+func (g Get) do() error {
+	client := webClient(15 * time.Second)
 	resp, err := client.Get(g.URL)
 	if err != nil {
 		var urlErr *url.Error

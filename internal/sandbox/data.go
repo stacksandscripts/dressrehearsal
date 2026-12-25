@@ -317,10 +317,11 @@ func Size(n int64) string {
 	return fmt.Sprintf("%.1f %cB", f, units[i])
 }
 
-// helperResult is what the copying commands print.
+// helperResult is what the helper commands print.
 type helperResult struct {
 	Report copier.Report
 	Tables map[string][]string
+	Pages  map[string]int
 	Error  string
 }
 

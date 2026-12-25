@@ -62,6 +62,7 @@ type rehearsal struct {
 	copies   *sandbox.Copies
 	volumes  map[string]bool // that containers of the copy may use
 	binds    map[string]bool // host paths that they may read
+	pages    map[string]int  // status of each start page that worked before the update
 }
 
 // Run rehearses the update and removes everything it created. An error means the
@@ -152,6 +153,9 @@ func (r *rehearsal) rehearse(ctx context.Context, in Input) (out Outcome, err er
 	}
 	had, err := r.tables(ctx, before)
 	if err != nil {
+		return out, err
+	}
+	if err := r.workingPages(ctx); err != nil {
 		return out, err
 	}
 	in.Step("the current version works on the copy", true)

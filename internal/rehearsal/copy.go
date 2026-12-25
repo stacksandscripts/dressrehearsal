@@ -41,8 +41,9 @@ type container struct {
 		}
 	}
 	Config struct {
-		Image  string
-		Labels map[string]string
+		Image        string
+		Labels       map[string]string
+		ExposedPorts map[string]struct{}
 	}
 	HostConfig struct {
 		Privileged, PublishAllPorts            bool
@@ -229,7 +230,10 @@ func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]pro
 	return r.hold(ctx, limited, target{
 		containers: r.containers,
 		webChecks:  func(ctx context.Context, _ []container) ([]problem, error) { return r.webChecks(ctx, updated) },
-		updated:    updated,
+		pages: func(ctx context.Context, all []container) ([]problem, error) {
+			return r.brokenPages(ctx, all, r.networkOf)
+		},
+		updated: updated,
 	}, upErr)
 }
 
@@ -237,6 +241,7 @@ func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]pro
 type target struct {
 	containers func(context.Context) ([]container, error)
 	webChecks  func(context.Context, []container) ([]problem, error)
+	pages      func(context.Context, []container) ([]problem, error)
 	updated    bool
 }
 
@@ -272,6 +277,11 @@ func (r *rehearsal) hold(ctx, limited context.Context, t target, upErr error) ([
 			if problems, err = t.webChecks(ctx, all); err != nil {
 				return nil, err
 			}
+			broken, err := t.pages(ctx, all)
+			if err != nil {
+				return nil, err
+			}
+			problems = append(problems, broken...)
 		}
 		switch {
 		case len(problems) > 0 || state != previous:
@@ -351,6 +361,11 @@ func (r *rehearsal) look(all []container, updated bool, w *watch) (final bool, p
 				w.unhealthySince[c.ID] = time.Now()
 			}
 			add(time.Since(w.unhealthySince[c.ID]) >= unhealthyFor, true, "fails its health check")
+		case w == nil && c.RestartCount > 0 && health != "healthy":
+			// Compose gave up on it, and this is a moment between two crashes.
+			add(true, true, "keeps stopping with an error")
+		case health == "starting" && w == nil:
+			add(false, false, "was still starting")
 		case health == "starting":
 			add(false, false, "was still starting when time ran out")
 		}
