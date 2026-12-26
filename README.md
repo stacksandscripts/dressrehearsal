@@ -1,4 +1,9 @@
-# Dress Rehearsal
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Dress Rehearsal" width="360">
+  </picture>
+</h1>
 
 **Try the update before it goes live.**
 
