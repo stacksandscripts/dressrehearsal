@@ -221,6 +221,8 @@ Compose settings the tool does not recognise are also refused, rather than ignor
 
 **Start pages:** a health check often shows no more than that a process is running. So the tool also opens `/` on every TCP port that a container opens, according to the Compose file or the image, up to 20 for each service. A page that worked with the current version (any web answer below status 500) has to work after the update too. Redirects are followed by their path only, on the same service. Pages that didn't work before don't count, and a working start page alone isn't enough for "safe". This was added after a trial with a real app: its update needed database migrations that a separate command runs, the health check still passed, and every page gave a server error.
 
+**Still working:** an app can pass its health check and show a page while it migrates its data. So after the 60 seconds, the tool compares how hard each container works with the same moment before the update. If one uses at least a fifth of a processor and three times what it did before, the tool keeps waiting until that settles. If it hasn't when time runs out, the result is "can't tell". This was added after a trial with Uptime Kuma 1 to 2: with a long history, it shows a "migration in progress" page for many minutes and reports as healthy. A migration that mostly waits, for example on a slow disk, can still be missed. The live stack isn't checked this way after applying, because being busy is normal there.
+
 A health check may fail for up to 3 minutes before it counts, because some apps report as unhealthy while they migrate. A service that is meant to finish, such as a migration job, passes when it exits without an error.
 
 The first round uses the current images with the Compose file as it is now, because Docker has no complete record of the old file. Storage is mounted as in the live containers.
@@ -234,7 +236,7 @@ The first round uses the current images with the Compose file as it is now, beca
 In particular, these are "can't tell":
 
 - An updated service has none of these. "It started" does not show that it works. The report suggests an `http` check to add.
-- The app was still starting, or migrating, when time ran out.
+- The app was still starting, or still working much harder than before the update, when time ran out.
 - A Postgres or SQLite table that had rows is missing or empty after the update. This may be a normal migration, so the user should look. The copy is stopped before SQLite files are read.
 - A service ran out of memory in the copy, or stopped by itself without an error.
 - Any copy, isolation or clean-up step failed.
