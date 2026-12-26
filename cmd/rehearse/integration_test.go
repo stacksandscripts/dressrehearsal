@@ -330,6 +330,17 @@ services:
 	compose("5", "{disable: true}")
 	expect(t, project, exitSafe, "SAFE")
 
+	// It looks fine while it is still migrating. This one never finishes.
+	publish(t, ref+":8", "alpine:3", page+"(while :; do :; done) & touch /tmp/ok; serve '200 OK'\n")
+	compose("8", health)
+	write(t, extra, "timeout: 20s\n")
+	expect(t, project, exitCantTell, "app was still working hard when time ran out")
+	// This one does.
+	publish(t, ref+":9", "alpine:3", page+"timeout 12 sh -c 'while :; do :; done' & touch /tmp/ok; serve '200 OK'\n")
+	compose("9", health)
+	write(t, extra, "timeout: 60s\n")
+	expect(t, project, exitSafe, "SAFE")
+
 	// The current version needs a way out, which the copy doesn't have.
 	write(t, extra, "timeout: 10s\n")
 	publish(t, ref+":6", "alpine:3", "ip route | grep -q default && touch /tmp/ok; exec sleep 300\n")

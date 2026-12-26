@@ -61,9 +61,10 @@ type rehearsal struct {
 	migration *service // runs the command that migrates the data, if there is one
 	world     *world
 	copies    *sandbox.Copies
-	volumes   map[string]bool // that containers of the copy may use
-	binds     map[string]bool // host paths that they may read
-	pages     map[string]int  // status of each start page that worked before the update
+	volumes   map[string]bool    // that containers of the copy may use
+	binds     map[string]bool    // host paths that they may read
+	pages     map[string]int     // status of each start page that worked before the update
+	usualLoad map[string]float64 // how hard each service worked before the update
 }
 
 // Run rehearses the update and removes everything it created. An error means the

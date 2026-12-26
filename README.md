@@ -45,6 +45,8 @@ migrate:
   command: [npm, run, migrate]
 ```
 
+If the updated copy is still working hard after it starts, it may be migrating your data, so the tool waits up to 10 minutes for that to settle. `timeout: 30m` in the same file gives a big migration longer.
+
 [The design](docs/design.md#rehearseyml) lists what else can go in that file.
 
 ## Tests

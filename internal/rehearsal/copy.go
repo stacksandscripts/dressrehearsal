@@ -241,6 +241,7 @@ func (r *rehearsal) start(ctx context.Context, file []byte, updated bool) ([]pro
 			return r.brokenPages(ctx, all, r.networkOf)
 		},
 		updated: updated,
+		load:    r.load,
 	}, upErr)
 }
 
@@ -250,6 +251,9 @@ type target struct {
 	webChecks  func(context.Context, []container) ([]problem, error)
 	pages      func(context.Context, []container) ([]problem, error)
 	updated    bool
+	// load is nil for the live stack, where people use the app and being busy
+	// is normal.
+	load func(context.Context, []container) (sample, bool)
 }
 
 // hold waits until everything has worked for long enough, or limited runs out.
@@ -271,6 +275,7 @@ func (r *rehearsal) hold(ctx, limited context.Context, t target, upErr error) ([
 	w := newWatch()
 	var goodSince time.Time
 	previous := ""
+	var samples []sample
 	for {
 		all, err := t.containers(ctx)
 		if err != nil {
@@ -290,6 +295,12 @@ func (r *rehearsal) hold(ctx, limited context.Context, t target, upErr error) ([
 			}
 			problems = append(problems, broken...)
 		}
+		if len(problems) == 0 && t.load != nil {
+			if s, ok := t.load(ctx, all); ok {
+				samples = append(samples, s)
+			}
+		}
+		var busy []problem
 		switch {
 		case len(problems) > 0 || state != previous:
 			goodSince = time.Time{}
@@ -300,9 +311,26 @@ func (r *rehearsal) hold(ctx, limited context.Context, t target, upErr error) ([
 		case goodSince.IsZero():
 			goodSince = time.Now()
 		case time.Since(goodSince) >= HoldFor:
-			return nil, nil
+			if t.load == nil {
+				return nil, nil
+			}
+			recent := time.Now().Add(-HoldFor / 2)
+			if len(samples) == 0 || samples[len(samples)-1].at.Before(recent) {
+				break // nothing to go by yet
+			}
+			now := typical(samples, recent)
+			if !t.updated {
+				r.usualLoad = now
+				return nil, nil
+			}
+			if busy = stillBusy(r.usualLoad, now); len(busy) == 0 {
+				return nil, nil
+			}
 		}
 		if limited.Err() != nil {
+			if len(problems) == 0 {
+				problems = busy
+			}
 			if len(problems) == 0 {
 				problems = []problem{{text: fmt.Sprintf("time ran out before everything had worked for %v without a restart", HoldFor)}}
 			}
