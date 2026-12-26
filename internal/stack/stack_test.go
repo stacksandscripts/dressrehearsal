@@ -267,3 +267,26 @@ timeout: 90s
 		}
 	}
 }
+
+// The examples in the documentation have to work when somebody copies them.
+func TestDocumentedSettings(t *testing.T) {
+	page, err := os.ReadFile("../../docs/configuration.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Services: map[string]map[string]json.RawMessage{"app": nil, "cache": nil, "transcoder": nil}}
+	examples := strings.Split(string(page), "```yaml\n")[1:]
+	if len(examples) == 0 {
+		t.Fatal("found no examples")
+	}
+	for _, e := range examples {
+		e, _, _ = strings.Cut(e, "```")
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, SettingsFile), []byte(e), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadSettings(&Project{Files: []string{filepath.Join(dir, "compose.yml")}}, cfg); err != nil {
+			t.Errorf("%v in:\n%s", err, e)
+		}
+	}
+}
