@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ type Change struct {
 	SettingsChanged bool // Compose would recreate it because its settings differ
 	Added           bool // in the Compose file, but has no container yet
 	BuiltLocally    bool // has a build section, so its new version isn't checked
+	Local           bool // New is an image on this machine, not a registry digest
 	Stopped         bool // has a container, but it isn't running
 }
 
@@ -61,6 +63,11 @@ func Changes(ctx context.Context, d docker.Runner, p *Project, cfg *Config) ([]C
 	return changes, nil
 }
 
+// Unused describes a service that has no container, such as an optional one.
+func Unused(ctx context.Context, d docker.Runner, cfg *Config, name string) (Change, error) {
+	return change(ctx, d, name, cfg, nil)
+}
+
 func change(ctx context.Context, d docker.Runner, name string, cfg *Config, live []Container) (Change, error) {
 	svc := cfg.Services[name]
 	c := Change{Service: name, Added: len(live) == 0, Stopped: len(live) > 0, BuiltLocally: isSet(svc["build"])}
@@ -89,7 +96,7 @@ func change(ctx context.Context, d docker.Runner, name string, cfg *Config, live
 	if policy == "never" {
 		var img image
 		img, err = inspectImage(ctx, d, c.NewImage)
-		c.New = img.ID
+		c.New, c.Local = img.ID, true
 	} else {
 		c.New, err = remoteDigest(ctx, d, c.NewImage)
 	}
@@ -123,6 +130,13 @@ func change(ctx context.Context, d docker.Runner, name string, cfg *Config, live
 type image struct {
 	ID          string `json:"Id"`
 	RepoDigests []string
+	Config      struct{ Volumes map[string]struct{} }
+}
+
+// ImageVolumes lists the folders an image asks Docker to keep in volumes.
+func ImageVolumes(ctx context.Context, d docker.Runner, ref string) ([]string, error) {
+	img, err := inspectImage(ctx, d, ref)
+	return slices.Sorted(maps.Keys(img.Config.Volumes)), err
 }
 
 func inspectImage(ctx context.Context, d docker.Runner, ref string) (image, error) {

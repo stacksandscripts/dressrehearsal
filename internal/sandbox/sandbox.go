@@ -24,6 +24,7 @@ import (
 const (
 	labelRun   = "dressrehearsal.run"
 	labelOwner = "dressrehearsal.owner"
+	labelImage = "dressrehearsal.image" // on a volume that notes a downloaded image
 
 	cleanupTimeout = 2 * time.Minute
 )
@@ -33,7 +34,9 @@ type Run struct {
 	ID string
 
 	d      docker.Runner
+	owner  string
 	labels []string // arguments that label whatever a command creates
+	count  int      // of volumes, to name them
 	helper string   // image that contains this program and nothing else
 	reaper *reaper
 }
@@ -55,6 +58,7 @@ func Start(ctx context.Context, d docker.Runner) (*Run, error) {
 	r := &Run{
 		ID:     id,
 		d:      d,
+		owner:  me.String(),
 		labels: []string{"--label", labelRun + "=" + id, "--label", labelOwner + "=" + me.String()},
 		helper: "dressrehearsal-helper:" + id,
 	}
@@ -72,6 +76,82 @@ func Start(ctx context.Context, d docker.Runner) (*Run, error) {
 	return r, nil
 }
 
+// Project is the Compose project name for the copy.
+func (r *Run) Project() string { return "dressrehearsal-" + r.ID }
+
+// Labels must be on every container of the copy, or clean-up won't find it.
+func (r *Run) Labels() map[string]string {
+	return map[string]string{labelRun: r.ID, labelOwner: r.owner}
+}
+
+// Volume creates an empty volume.
+func (r *Run) Volume(ctx context.Context, extraLabels ...string) (string, error) {
+	name := fmt.Sprintf("dressrehearsal-%s-%d", r.ID, r.count)
+	r.count++
+	args := slices.Concat([]string{"volume", "create"}, r.labels)
+	for _, l := range extraLabels {
+		args = append(args, "--label", l)
+	}
+	if _, stderr, err := r.d.Run(ctx, append(args, name)...); err != nil {
+		return "", docker.Error("couldn't create a volume", err, stderr)
+	}
+	return name, nil
+}
+
+// Pull downloads an image by its digest, which leaves local tags alone. The
+// image is removed with the rest of the run, unless it was already here.
+func (r *Run) Pull(ctx context.Context, ref, platform string) error {
+	if _, _, err := r.d.Run(ctx, "image", "inspect", ref); err == nil {
+		return nil
+	}
+	// A downloaded image can't be labelled, so leave a note first. That way it
+	// is cleaned up even if this program is killed during the download.
+	if _, err := r.Volume(ctx, labelImage+"="+ref); err != nil {
+		return err
+	}
+	args := []string{"pull", "--quiet"}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
+	if _, stderr, err := r.d.Run(ctx, append(args, ref)...); err != nil {
+		return docker.Error("couldn't download "+ref, err, stderr)
+	}
+	return nil
+}
+
+// CheckRoom fails if the disk is already too full to download anything.
+func (r *Run) CheckRoom(ctx context.Context) error {
+	volume, err := r.Volume(ctx)
+	if err != nil {
+		return err
+	}
+	res, err := r.onVolume(ctx, Source{Volume: volume}, volume, nil, cmdRoom, nil)
+	if err != nil {
+		return err
+	}
+	return enoughRoom(0, res.Report.DiskFree, res.Report.DiskTotal)
+}
+
+// CloseCopy removes the copy, but keeps the images until Close.
+func (r *Run) CloseCopy(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	return removeSome(ctx, r.d, r.ID, true)
+}
+
+// KeepDownloads makes every later clean-up leave the downloaded images alone,
+// because the live stack is about to use them.
+func (r *Run) KeepDownloads(ctx context.Context) error {
+	notes, err := imageNotes(ctx, r.d, r.ID)
+	if err != nil || len(notes) == 0 {
+		return err
+	}
+	if _, stderr, err := r.d.Run(ctx, append([]string{"volume", "rm"}, notes...)...); err != nil {
+		return docker.Error("couldn't keep the downloaded images", err, stderr)
+	}
+	return nil
+}
+
 // Close removes everything the run created. It works even if ctx is cancelled.
 func (r *Run) Close(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -85,10 +165,14 @@ func (r *Run) Close(ctx context.Context) error {
 // container returns the arguments for running this program in a container with
 // as little access as possible. Flags can loosen that, since the last one wins.
 func (r *Run) container(network string, flags []string, args ...string) []string {
+	return r.containerFrom(r.helper, network, flags, args...)
+}
+
+func (r *Run) containerFrom(image, network string, flags []string, args ...string) []string {
 	return slices.Concat([]string{"run"}, r.labels, []string{
 		"--network", network, "--pull", "never", "--user", "65534:65534", "--read-only",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m",
-	}, flags, []string{r.helper}, args)
+	}, flags, []string{image}, args)
 }
 
 func validID(id string) bool {

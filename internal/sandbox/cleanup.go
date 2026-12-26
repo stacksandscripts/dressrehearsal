@@ -18,6 +18,7 @@ var kinds = []struct {
 	list, remove []string
 }{
 	{"containers", []string{"ps", "--all", "--quiet", "--no-trunc"}, []string{"rm", "--force", "--volumes"}},
+	{"downloaded images", nil, nil}, // see removeDownloads
 	{"networks", []string{"network", "ls", "--quiet", "--no-trunc"}, []string{"network", "rm"}},
 	{"volumes", []string{"volume", "ls", "--quiet"}, []string{"volume", "rm", "--force"}},
 	{"images", []string{"images", "--quiet", "--no-trunc"}, []string{"rmi", "--force"}},
@@ -27,6 +28,11 @@ var kinds = []struct {
 // It keeps going until two looks in a row find nothing, because Docker may still
 // be finishing a request from a command that was killed.
 func remove(ctx context.Context, d docker.Runner, id string) error {
+	return removeSome(ctx, d, id, false)
+}
+
+// removeSome can leave the images of a run, and the notes about them, for later.
+func removeSome(ctx context.Context, d docker.Runner, id string, keepImages bool) error {
 	if !validID(id) {
 		return errors.New("refusing to clean up without a valid run ID")
 	}
@@ -36,11 +42,27 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 	for range 20 {
 		left, lastErr = nil, nil
 		for _, k := range kinds {
+			if keepImages && strings.HasSuffix(k.name, "images") {
+				continue
+			}
+			if k.list == nil {
+				if err := removeDownloads(ctx, d, id); err != nil {
+					return err
+				}
+				continue
+			}
 			out, stderr, err := d.Run(ctx, append(slices.Clone(k.list), "--filter", "label="+labelRun+"="+id)...)
 			if err != nil {
 				return docker.Error("couldn't list what to clean up", err, stderr)
 			}
 			ids := slices.Compact(slices.Sorted(slices.Values(strings.Fields(string(out)))))
+			if keepImages && k.name == "volumes" {
+				notes, err := imageNotes(ctx, d, id)
+				if err != nil {
+					return err
+				}
+				ids = slices.DeleteFunc(ids, func(v string) bool { return slices.Contains(notes, v) })
+			}
 			if len(ids) == 0 {
 				continue
 			}
@@ -61,6 +83,30 @@ func remove(ctx context.Context, d docker.Runner, id string) error {
 		}
 	}
 	return fmt.Errorf("couldn't clean up run %s, which still has %s (%v)", id, strings.Join(left, ", "), lastErr)
+}
+
+// removeDownloads removes the images that the run noted before downloading them.
+// Failures don't matter: the image may never have arrived, or the user may have
+// started using it, in which case Docker rightly refuses.
+func removeDownloads(ctx context.Context, d docker.Runner, id string) error {
+	out, stderr, err := d.Run(ctx, "volume", "ls", "--filter", "label="+labelRun+"="+id,
+		"--filter", "label="+labelImage, "--format", fmt.Sprintf("{{.Label %q}}", labelImage))
+	if err != nil {
+		return docker.Error("couldn't list what to clean up", err, stderr)
+	}
+	for _, ref := range strings.Fields(string(out)) {
+		d.Run(ctx, "rmi", ref)
+	}
+	return nil
+}
+
+// imageNotes lists the volumes that note which images the run downloaded.
+func imageNotes(ctx context.Context, d docker.Runner, id string) ([]string, error) {
+	out, stderr, err := d.Run(ctx, "volume", "ls", "--quiet", "--filter", "label="+labelRun+"="+id, "--filter", "label="+labelImage)
+	if err != nil {
+		return nil, docker.Error("couldn't list what to clean up", err, stderr)
+	}
+	return strings.Fields(string(out)), nil
 }
 
 // Sweep removes what earlier runs left behind when they were killed or the

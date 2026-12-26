@@ -25,6 +25,7 @@ type Report struct {
 	Bytes     int64    // size of everything that would be copied
 	Files     int      // regular files, including databases
 	Databases []string // SQLite files, relative to the mount
+	Postgres  []Postgres
 	Skipped   []string // sockets, pipes and devices, which can't be copied
 	Problems  []string // reasons not to copy it
 
@@ -51,16 +52,13 @@ var unsupported = map[string]string{
 
 // Scan looks through the mount at src without copying anything. dst is only used
 // to find out how much room there is.
-func Scan(src, dst string) (Report, error) {
+func Scan(src, dst string, opt Options) (Report, error) {
 	var r Report
-	var disk syscall.Statfs_t
-	if err := syscall.Statfs(dst, &disk); err != nil {
-		return r, fmt.Errorf("couldn't check the free space: %w", err)
+	var err error
+	if r.DiskFree, r.DiskTotal, err = Room(dst); err != nil {
+		return r, err
 	}
-	r.DiskFree = int64(disk.Bavail) * int64(disk.Bsize)
-	r.DiskTotal = int64(disk.Blocks) * int64(disk.Bsize)
-
-	entries, err := walk(src)
+	entries, err := walk(src, opt)
 	if err != nil {
 		return r, err
 	}
@@ -70,13 +68,23 @@ func Scan(src, dst string) (Report, error) {
 			r.Problems = append(r.Problems, fmt.Sprintf("holds %s (%s), which this version can't copy", what, e.rel))
 		}
 		if base == "PG_VERSION" && exists(filepath.Join(src, filepath.Dir(e.rel), "global", "pg_control")) {
-			r.Problems = append(r.Problems, "holds a Postgres database, which this version can't copy yet")
+			pg, inUse, err := readPostgres(src, filepath.Dir(e.rel))
+			if err != nil {
+				return r, err
+			}
+			// Without a server, it is just files that nobody is writing to.
+			if inUse {
+				r.Postgres = append(r.Postgres, pg)
+			}
 		}
 		switch mode := e.info.Mode(); {
 		case mode.IsRegular():
 			r.Files++
 			r.Bytes += e.info.Size()
 			db, err := isSQLite(filepath.Join(src, e.rel))
+			if opt.ignored(e.rel) && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return r, readError(e.rel, err)
 			}
@@ -94,9 +102,42 @@ func Scan(src, dst string) (Report, error) {
 	return r, nil
 }
 
+// SpecialFiles finds sockets, pipes and devices without opening any file.
+func SpecialFiles(root string) ([]string, error) {
+	entries, err := walk(root, Options{})
+	var found []string
+	for _, e := range entries {
+		if !e.info.IsDir() && !e.info.Mode().IsRegular() && e.info.Mode()&fs.ModeSymlink == 0 {
+			found = append(found, e.rel)
+		}
+	}
+	return found, err
+}
+
+// Room returns the free space and the size of the disk that holds dir.
+func Room(dir string) (free, total int64, err error) {
+	var disk syscall.Statfs_t
+	if err := syscall.Statfs(dir, &disk); err != nil {
+		return 0, 0, fmt.Errorf("couldn't check the free space: %w", err)
+	}
+	return int64(disk.Bavail) * int64(disk.Bsize), int64(disk.Blocks) * int64(disk.Bsize), nil
+}
+
+// Options adjust a copy. Paths are relative to the mount.
+type Options struct {
+	LeaveEmpty []string // folders to create but not fill, because something else will
+	Ignore     []string // files, or folders of files, that may change meanwhile
+}
+
+func (o Options) ignored(rel string) bool {
+	return slices.ContainsFunc(o.Ignore, func(p string) bool {
+		return p == "." || rel == p || strings.HasPrefix(rel, p+"/")
+	})
+}
+
 // Copy copies the mount at src into the empty folder dst.
-func Copy(src, dst string) error {
-	entries, err := walk(src)
+func Copy(src, dst string, opt Options) error {
+	entries, err := walk(src, opt)
 	if err != nil {
 		return err
 	}
@@ -108,6 +149,9 @@ func Copy(src, dst string) error {
 		if err := copyFile(src, filepath.Join(dst, SingleFile), e); err != nil {
 			return err
 		}
+		if opt.ignored(".") {
+			return nil
+		}
 		return unchanged(src, entries)
 	}
 
@@ -115,6 +159,9 @@ func Copy(src, dst string) error {
 	for _, e := range entries {
 		if e.info.Mode().IsRegular() {
 			db, err := isSQLite(filepath.Join(src, e.rel))
+			if opt.ignored(e.rel) && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return readError(e.rel, err)
 			}
@@ -167,13 +214,21 @@ func Copy(src, dst string) error {
 			}
 			linked[id] = to
 		}
-		if err := copyFile(filepath.Join(src, e.rel), to, e); err != nil {
+		err := copyFile(filepath.Join(src, e.rel), to, e)
+		if err != nil && opt.ignored(e.rel) && !exists(filepath.Join(src, e.rel)) {
+			delete(linked, [2]uint64{uint64(e.stat.Dev), e.stat.Ino})
+			err = os.RemoveAll(to)
+		}
+		if err != nil {
 			return err
 		}
 	}
 	for _, e := range entries {
 		if e.info.Mode()&fs.ModeSymlink != 0 {
 			target, err := os.Readlink(filepath.Join(src, e.rel))
+			if opt.ignored(e.rel) && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return readError(e.rel, err)
 			}
@@ -189,29 +244,42 @@ func Copy(src, dst string) error {
 	// Folders last, innermost first, because filling one changes its time.
 	for _, e := range slices.Backward(entries) {
 		if e.info.IsDir() {
-			if err := setMetadata(filepath.Join(src, e.rel), filepath.Join(dst, e.rel), e); err != nil {
+			from := filepath.Join(src, e.rel)
+			if opt.ignored(e.rel) && !exists(from) {
+				continue
+			}
+			if err := setMetadata(from, filepath.Join(dst, e.rel), e); err != nil {
 				return err
 			}
 		}
 	}
-	return unchanged(src, files)
+	return unchanged(src, slices.DeleteFunc(files, func(e entry) bool { return opt.ignored(e.rel) }))
 }
 
-func walk(root string) ([]entry, error) {
+func walk(root string, opt Options) ([]entry, error) {
 	var all []entry
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(root, path)
 		if relErr != nil {
 			return relErr
 		}
+		if opt.ignored(rel) && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return readError(rel, err)
 		}
 		info, err := d.Info()
+		if opt.ignored(rel) && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return readError(rel, err)
 		}
 		all = append(all, entry{rel, info, info.Sys().(*syscall.Stat_t)})
+		if d.IsDir() && slices.Contains(opt.LeaveEmpty, rel) {
+			return fs.SkipDir
+		}
 		return nil
 	})
 	return all, err

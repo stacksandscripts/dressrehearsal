@@ -28,12 +28,25 @@ const (
 
 // Container is a live container that belongs to the stack.
 type Container struct {
+	ID         string
 	Service    string
 	ImageID    string // the exact image it runs
 	ImageRef   string // the name it was started with
 	ConfigHash string
 	Running    bool
 	Mounts     []Mount
+
+	env []string // holds secrets, so it isn't exported and must not be printed
+}
+
+// Getenv returns one of the container's environment variables. It may be secret.
+func (c Container) Getenv(name string) string {
+	for _, kv := range c.env {
+		if k, v, _ := strings.Cut(kv, "="); k == name {
+			return v
+		}
+	}
+	return ""
 }
 
 // Mount is storage that a live container uses.
@@ -42,6 +55,7 @@ type Mount struct {
 	Name        string // of a volume
 	Source      string // path on the host
 	Destination string // path in the container
+	RW          bool
 }
 
 // Project is a Compose project that is running on this host.
@@ -54,6 +68,7 @@ type Project struct {
 }
 
 type inspected struct {
+	ID     string `json:"Id"`
 	Image  string
 	State  struct{ Running bool }
 	Mounts []Mount
@@ -61,6 +76,7 @@ type inspected struct {
 	Config struct {
 		Image  string
 		Labels map[string]string
+		Env    []string
 	}
 }
 
@@ -107,12 +123,14 @@ func Find(ctx context.Context, d docker.Runner, arg string) (*Project, error) {
 		}
 		running = running || c.State.Running
 		p.Containers = append(p.Containers, Container{
+			ID:         c.ID,
 			Service:    l[labelService],
 			ImageID:    c.Image,
 			ImageRef:   c.Config.Image,
 			ConfigHash: l[labelConfigHash],
 			Running:    c.State.Running,
 			Mounts:     c.Mounts,
+			env:        c.Config.Env,
 		})
 	}
 	if !running {

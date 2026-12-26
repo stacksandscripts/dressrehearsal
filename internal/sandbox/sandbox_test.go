@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stacksandscripts/dressrehearsal/internal/copier"
 )
 
 func TestOwnerGone(t *testing.T) {
@@ -165,5 +167,26 @@ func TestMountFlagKeepsOddPaths(t *testing.T) {
 	got := mountFlag([]string{"type=bind", `src=/a, "b"`})
 	if want := `type=bind,"src=/a, ""b"""`; got != want {
 		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+func TestServing(t *testing.T) {
+	data := Source{Path: "/srv/app"}
+	pg := copier.Postgres{Folder: "db/pg", ServerPath: "/var/lib/postgresql/data/pg"}
+	c := func(id string, running bool, source Source, at string) Container {
+		return Container{ID: id, Running: running, Mounts: []Mount{{source, at}}}
+	}
+	got := serving([]Container{
+		c("stopped", false, Source{Path: "/srv/app/db"}, "/var/lib/postgresql/data"),
+		c("server", true, Source{Path: "/srv/app/db"}, "/var/lib/postgresql/data"),
+		c("backup", true, data, "/backup"),
+		c("unrelated", true, Source{Volume: "v"}, "/var/lib/postgresql/data"),
+	}, data, pg)
+	if len(got) != 1 || got[0].ID != "server" {
+		t.Errorf("got %+v", got)
+	}
+	v := Source{Volume: "v"}
+	if got := serving([]Container{c("server", true, v, "/data")}, v, copier.Postgres{Folder: ".", ServerPath: "/data/"}); len(got) != 1 {
+		t.Errorf("volume: got %+v", got)
 	}
 }

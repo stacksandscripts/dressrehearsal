@@ -1,14 +1,14 @@
 name: test
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -20,6 +20,6 @@ jobs:
       - run: go test -race ./...
       - name: Test against real Docker
         # One package at a time: they compare the state of the whole Docker host.
-        run: go test -tags integration -p 1 ./cmd/... ./internal/sandbox/
+        run: go test -tags integration -timeout 20m -p 1 ./cmd/... ./internal/sandbox/
         env:
           CGO_ENABLED: 0

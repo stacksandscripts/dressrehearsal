@@ -19,6 +19,10 @@ type Refusal struct {
 	Reason  string
 }
 
+// IsSet reports whether a service in the resolved file has a setting that does
+// anything.
+func (c *Config) IsSet(service, setting string) bool { return isSet(c.Services[service][setting]) }
+
 // Host is what matters about the machine Docker runs on.
 type Host struct {
 	Socket  string // path of the Docker socket
@@ -78,7 +82,7 @@ var knownTopLevel = set("name", "services", "networks", "volumes", "secrets", "c
 var knownDeploy = set("mode", "replicas", "labels", "resources", "restart_policy")
 
 // Refusals lists everything that stops this stack from being rehearsed.
-func Refusals(p *Project, cfg *Config, host *Host) []Refusal {
+func Refusals(p *Project, cfg *Config, s *Settings, host *Host) []Refusal {
 	var all []Refusal
 	for _, name := range cfg.TopLevel {
 		if !knownTopLevel[name] && !strings.HasPrefix(name, "x-") {
@@ -92,20 +96,31 @@ func Refusals(p *Project, cfg *Config, host *Host) []Refusal {
 			all = append(all, Refusal{c.Service, "has a container but is no longer in the Compose file"})
 		}
 		inUse[c.Service] = true
+		// The live container may still have mounts that the file no longer lists.
+		for _, m := range c.Mounts {
+			if m.Type != "bind" {
+				continue
+			}
+			if r := (Refusal{c.Service, refuseBind(m.Source, host)}); r.Reason != "" && !slices.Contains(all, r) {
+				all = append(all, r)
+			}
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Services)) {
 		svc := cfg.Services[name]
-		if !inUse[name] && isSet(svc["profiles"]) {
+		if migrates := s.Migrate != nil && s.Migrate.Service == name; !inUse[name] && isSet(svc["profiles"]) && !migrates {
 			continue // an optional service nobody has turned on
 		}
-		for _, reason := range refuseService(svc, host) {
-			all = append(all, Refusal{name, reason})
+		for _, reason := range refuseService(svc, host, slices.Contains(s.WithoutDevices, name)) {
+			if r := (Refusal{name, reason}); !slices.Contains(all, r) {
+				all = append(all, r)
+			}
 		}
 	}
 	return all
 }
 
-func refuseService(svc map[string]json.RawMessage, host *Host) []string {
+func refuseService(svc map[string]json.RawMessage, host *Host, withoutDevices bool) []string {
 	var reasons []string
 	add := func(format string, args ...any) { reasons = append(reasons, fmt.Sprintf(format, args...)) }
 
@@ -122,7 +137,9 @@ func refuseService(svc map[string]json.RawMessage, host *Host) []string {
 		case "use_api_socket":
 			add("has access to Docker itself, so a copy could change live containers")
 		case "devices", "gpus", "device_cgroup_rules":
-			add("uses hardware (%s) that the live stack may be using", key)
+			if !withoutDevices {
+				add("uses hardware (%s) that the live stack may be using (list it under without_devices in %s to rehearse without that)", key, SettingsFile)
+			}
 		case "network_mode", "pid", "ipc":
 			var mode string
 			if json.Unmarshal(raw, &mode) != nil || !ownNamespace(key, mode) {
@@ -145,7 +162,7 @@ func refuseService(svc map[string]json.RawMessage, host *Host) []string {
 		case "volumes_from", "external_links":
 			add("depends on another container directly (%s)", key)
 		case "deploy":
-			reasons = append(reasons, refuseDeploy(raw)...)
+			reasons = append(reasons, refuseDeploy(raw, withoutDevices)...)
 		case "volumes":
 			reasons = append(reasons, refuseMounts(raw, host)...)
 		default:
@@ -168,7 +185,7 @@ func ownNamespace(key, mode string) bool {
 	return false
 }
 
-func refuseDeploy(raw json.RawMessage) []string {
+func refuseDeploy(raw json.RawMessage, withoutDevices bool) []string {
 	var deploy map[string]json.RawMessage
 	if json.Unmarshal(raw, &deploy) != nil {
 		return []string{"has deploy settings that couldn't be read"}
@@ -187,7 +204,7 @@ func refuseDeploy(raw json.RawMessage) []string {
 		return append(reasons, "has deploy.resources settings that couldn't be read")
 	}
 	for _, r := range []map[string]json.RawMessage{resources.Limits, resources.Reservations} {
-		if isSet(r["devices"]) || isSet(r["generic_resources"]) {
+		if !withoutDevices && (isSet(r["devices"]) || isSet(r["generic_resources"])) {
 			reasons = append(reasons, "uses hardware (deploy.resources) that the live stack may be using")
 		}
 	}
@@ -207,7 +224,7 @@ func refuseMounts(raw json.RawMessage, host *Host) []string {
 		switch m.Type {
 		case "volume", "tmpfs":
 		case "bind":
-			if r := refuseBind(m.Source, host); r != "" {
+			if r := refuseBind(Unescape(m.Source), host); r != "" {
 				reasons = append(reasons, r)
 			}
 			if strings.HasSuffix(m.Bind.Propagation, "shared") {

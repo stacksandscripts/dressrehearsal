@@ -3,12 +3,14 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -160,6 +162,8 @@ func liveVolume(t *testing.T, name string) Source {
 	return Source{Volume: name}
 }
 
+func using(sources ...Source) CopyInput { return CopyInput{Sources: sources} }
+
 func TestCopyData(t *testing.T) {
 	busy := liveVolume(t, "dr-test-busy")
 	idle := liveVolume(t, "dr-test-idle")
@@ -200,7 +204,7 @@ func TestCopyData(t *testing.T) {
 		}
 	}
 
-	got, err := r.Copy(t.Context(), []Source{busy, {Path: outer}, {Path: inner}, {Path: single}, {Path: socket}, busy})
+	got, err := r.Copy(t.Context(), using(busy, Source{Path: outer}, Source{Path: inner}, Source{Path: single}, Source{Path: socket}, busy))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +240,7 @@ func TestCopyData(t *testing.T) {
 	sh(t, "cp -a /from/. /to/", "type=volume,readonly,dst=/from,src="+got.Where[busy].Volume, "type=volume,dst=/to,src=dr-test-idle")
 	before := sh(t, "cd /d && stat . * && sha256sum *", "type=volume,readonly,dst=/d,src=dr-test-idle")
 	r2 := start(t)
-	if _, err := r2.Copy(t.Context(), []Source{idle}); err != nil {
+	if _, err := r2.Copy(t.Context(), using(idle)); err != nil {
 		t.Errorf("idle database: %v", err)
 	}
 	if after := sh(t, "cd /d && stat . * && sha256sum *", "type=volume,readonly,dst=/d,src=dr-test-idle"); after != before {
@@ -248,22 +252,134 @@ func TestCopyRefusals(t *testing.T) {
 	for name, tc := range map[string]struct{ script, want string }{
 		"redis":    {"touch dump.rdb", "holds a Redis database"},
 		"mysql":    {"mkdir db; touch db/ibdata1", "holds a MySQL or MariaDB database"},
-		"postgres": {"mkdir global; touch PG_VERSION global/pg_control", "holds a Postgres database"},
+		"postgres": {"mkdir global; touch PG_VERSION global/pg_control; printf '1\\n/d\\n0\\n5432\\n' > postmaster.pid", "not by a running container"},
 		"damaged":  {"{ printf 'SQLite format 3\\0'; head -c 9000 /dev/urandom; } > app.db", "SQLite database app.db"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := liveVolume(t, "dr-test-"+name)
 			sh(t, "cd /d; "+tc.script, "type=volume,dst=/d,src="+s.Volume)
-			_, err := start(t).Copy(t.Context(), []Source{s})
+			_, err := start(t).Copy(t.Context(), using(s))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("got %v, want something about %q", err, tc.want)
 			}
 		})
 	}
-	if _, err := start(t).Copy(t.Context(), []Source{{Volume: "dr-test-missing"}}); err == nil {
+	if _, err := start(t).Copy(t.Context(), using(Source{Volume: "dr-test-missing"})); err == nil {
 		t.Error("a missing volume was accepted")
 	}
 	if out, _, _ := (docker.CLI{}).Run(t.Context(), "volume", "ls", "--quiet", "--filter", "name=dr-test-missing"); len(out) > 0 {
 		t.Error("a missing volume was created")
+	}
+}
+
+func TestCopyPostgres(t *testing.T) {
+	const image = "postgres:16-alpine"
+	for name, tc := range map[string]struct {
+		env    []string
+		folder string // where the data is inside the volume
+		user   string
+	}{
+		"defaults": {[]string{"POSTGRES_HOST_AUTH_METHOD=trust"}, ".", ""},
+		"password": {[]string{"POSTGRES_USER=app", "POSTGRES_PASSWORD=s3 cret'\"$", "POSTGRES_INITDB_ARGS=--auth=scram-sha-256",
+			"PGDATA=/var/lib/postgresql/data/pgdata", "PGPORT=5544"}, "pgdata", "app"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := docker.CLI{}
+			s := liveVolume(t, "dr-test-pg-"+name)
+			args := []string{"run", "--detach", "--mount", "type=volume,src=" + s.Volume + ",dst=/var/lib/postgresql/data"}
+			var password string
+			for _, e := range tc.env {
+				args = append(args, "--env", e)
+				if v, ok := strings.CutPrefix(e, "POSTGRES_PASSWORD="); ok {
+					password = v
+				}
+			}
+			out, stderr, err := d.Run(t.Context(), append(args, image)...)
+			if err != nil {
+				t.Fatalf("%v: %s", err, stderr)
+			}
+			id := strings.TrimSpace(string(out))
+			t.Cleanup(func() { d.Run(context.Background(), "rm", "--force", "--volumes", id) })
+
+			db := cmp.Or(tc.user, "postgres")
+			psql := func(container, sql string) (string, error) {
+				out, stderr, err := d.Run(t.Context(), "exec", "--env", "PGPASSWORD="+password, container,
+					"psql", "--no-psqlrc", "-v", "ON_ERROR_STOP=1", "-U", db, "-Atc", sql)
+				if err != nil {
+					err = docker.Error("psql", err, stderr)
+				}
+				return strings.TrimSpace(string(out)), err
+			}
+			ready := func(container string) {
+				t.Helper()
+				for stop := time.Now().Add(40 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+					// The image runs a temporary server first, which doesn't accept
+					// network connections.
+					_, _, err := d.Run(t.Context(), "exec", container, "pg_isready", "--quiet", "--host", "127.0.0.1")
+					if err == nil {
+						return
+					}
+					if time.Now().After(stop) {
+						logs, stderr, _ := d.Run(t.Context(), "logs", "--tail", "5", container)
+						t.Fatalf("Postgres never started: %s%s", logs, stderr)
+					}
+				}
+			}
+			ready(id)
+			if _, err := psql(id, "CREATE TABLE a(i serial, v text); CREATE TABLE b(i serial, v text); INSERT INTO a(v) SELECT repeat('x', 500) FROM generate_series(1, 50000); INSERT INTO b(v) SELECT '' FROM a"); err != nil {
+				t.Fatal(err)
+			}
+			// Each write adds a row to both tables, so a copy that mixes two moments
+			// would show up as a difference.
+			_, stderr, err = d.Run(t.Context(), "exec", "--detach", "--env", "PGPASSWORD="+password, id, "sh", "-c",
+				"while echo 'BEGIN; INSERT INTO a(v) VALUES (1); INSERT INTO b(v) VALUES (1); COMMIT;'; do :; done | psql --quiet -U "+db)
+			if err != nil {
+				t.Fatalf("%v: %s", err, stderr)
+			}
+
+			live := Container{ID: id, Image: image, Running: true, PostgresUser: tc.user, PostgresPassword: password,
+				Mounts: []Mount{{Source: s, Destination: "/var/lib/postgresql/data"}}}
+			r := start(t)
+			got, err := r.Copy(t.Context(), CopyInput{Sources: []Source{s}, Containers: []Container{live}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := psql(id, "SELECT count(*) FROM pg_replication_slots"); err != nil || n != "0" {
+				t.Errorf("left something on the live server: %q, %v", n, err)
+			}
+
+			// The copy has to work on the same version, and fail on the next one the
+			// way the live data would.
+			on := func(image string) string {
+				out, stderr, err := d.Run(t.Context(), append(slices.Concat([]string{"run", "--detach", "--network", "none"}, r.labels),
+					"--env", "PGDATA=/var/lib/postgresql/data/"+tc.folder,
+					"--mount", "type=volume,src="+got.Where[s].Volume+",dst=/var/lib/postgresql/data", image)...)
+				if err != nil {
+					t.Fatalf("%v: %s", err, stderr)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			next := on("postgres:17-alpine")
+			d.Run(t.Context(), "wait", next)
+			if logs, stderr, _ := d.Run(t.Context(), "logs", next); !strings.Contains(string(logs)+string(stderr), "incompatible with server") {
+				t.Errorf("Postgres 17 didn't reject the copy:\n%s%s", logs, stderr)
+			}
+			same := on(image)
+			ready(same)
+			counts, err := psql(same, "SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)")
+			a, b, _ := strings.Cut(counts, "|")
+			if err != nil || a != b || len(a) < 5 {
+				t.Errorf("the copy has %s rows, %v", counts, err)
+			}
+
+			if password != "" {
+				live.PostgresPassword = "wrong-hunter2"
+				_, err := start(t).Copy(t.Context(), CopyInput{Sources: []Source{s}, Containers: []Container{live}})
+				if err == nil || strings.Contains(err.Error(), "hunter2") {
+					t.Errorf("wrong password: %v", err)
+				}
+			}
+		})
 	}
 }
