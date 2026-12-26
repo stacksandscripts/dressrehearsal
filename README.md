@@ -37,6 +37,14 @@ checks:
     contains: "Sign in"
 ```
 
+Some apps don't migrate their data when they start, but need a command for it, such as `docker compose run app npm run migrate`. Name it, and it runs on the copy before the updated app starts. **Applying the update then also runs it on the live data.**
+
+```yaml
+migrate:
+  service: app
+  command: [npm, run, migrate]
+```
+
 [The design](docs/design.md#rehearseyml) lists what else can go in that file.
 
 ## Tests

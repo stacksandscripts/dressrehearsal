@@ -658,3 +658,104 @@ func interrupt(t *testing.T, sig syscall.Signal, delay time.Duration) {
 		t.Errorf("%v after %v left something behind\nbefore:\n%s\nafter:\n%s", sig, delay, before, after)
 	}
 }
+
+// TestMigration updates an app whose data is migrated by a separate command.
+func TestMigration(t *testing.T) {
+	ref := registry(t)
+	dir := t.TempDir()
+	file, extra := filepath.Join(dir, "compose.yml"), filepath.Join(dir, "rehearse.yml")
+	// It is always healthy, but its page only works with the right data.
+	app := func(version string) string {
+		return `[ -e /data/version ] || echo 1 >/data/version
+cat > /answer <<'EOF'
+while read -r line && [ "${#line}" -gt 1 ]; do :; done
+status="500 Oops"; [ "$(cat /data/version)" = ` + version + ` ] && status="200 OK"
+printf "HTTP/1.0 $status\r\n\r\n"
+EOF
+touch /tmp/ok; exec nc -lk -p 8080 -e sh /answer
+`
+	}
+	compose := func(tag string) {
+		write(t, file, fmt.Sprintf(`
+services:
+  app:
+    image: %[1]s:%[2]s
+    init: true
+    container_name: %[4]s-named
+    expose: [8080]
+    healthcheck: %[3]s
+    volumes: ["data:/data"]
+    depends_on: {db: {condition: service_healthy}}
+  db:
+    image: %[1]s:db%[2]s
+    init: true
+    healthcheck: %[3]s
+  tool:
+    image: %[1]s:tool
+    profiles: [tools]
+    volumes: ["data:/data"]
+    depends_on: {db: {condition: service_healthy}}
+volumes: {data: {}}
+`, ref, tag, health, project))
+	}
+	version := func() string { return dockerCmd(t, "exec", project+"-named", "cat", "/data/version") }
+	publish(t, ref+":1", "alpine:3", app("1"))
+	publish(t, ref+":2", "alpine:3", app("2"))
+	publish(t, ref+":db1", "alpine:3", works)
+	publish(t, ref+":db2", "alpine:3", "echo 2; "+works)
+	publish(t, ref+":tool", "alpine:3", "echo 2 >/data/version\n")
+	compose("1")
+	up(t, file)
+	compose("2")
+
+	write(t, extra, "timeout: 15s\n")
+	expect(t, project, exitFailed, "(status 500); if a separate command migrates its data, name that under migrate in rehearse.yml")
+
+	write(t, extra, "timeout: 15s\nmigrate: {service: tool}\n")
+	expect(t, project, exitSafe, "the migration command of tool runs", "✓ the migration ran on the copy", "SAFE")
+	write(t, extra, "timeout: 15s\nmigrate: {service: tool, command: [sh, -c, 'a=4; exit $a']}\n")
+	expect(t, project, exitFailed, "✗ the migration ran on the copy", "the migration command stopped with error code 4")
+	if v := version(); v != "1" {
+		t.Fatalf("a rehearsal changed the live data to version %q", v)
+	}
+
+	apply := func(command string, wantCode int, want ...string) {
+		t.Helper()
+		write(t, extra, "timeout: 15s\nmigrate: {service: app, command: [sh, -c, '"+command+"']}\n")
+		var out bytes.Buffer
+		if code := run(t.Context(), docker.CLI{}, []string{project, "--apply"}, nil, &out, &out); code != wantCode {
+			t.Errorf("exit code %d, want %d\n%s", code, wantCode, &out)
+		}
+		for _, w := range want {
+			if !strings.Contains(out.String(), w) {
+				t.Errorf("output lacks %q\n%s", w, &out)
+			}
+		}
+	}
+	migrations := func() []string {
+		return strings.Fields(dockerCmd(t, "ps", "--all", "--quiet", "--filter", "name="+project+"-migration-"))
+	}
+	// Only the live stack has a way out, so this breaks there and not on the copy.
+	apply("ip route | grep -q default && exit 5; echo 2 >/data/version", exitApplyFailed,
+		"SAFE", "✗ the migration ran on the live stack", "docker logs "+project+"-migration-")
+	if v, image := version(), dockerCmd(t, "inspect", "--format", "{{.Config.Image}}", project+"-named"); v != "1" || image != ref+":1" {
+		t.Errorf("the app was updated after a failed migration: data %q, image %s", v, image)
+	}
+	kept := migrations()
+	if len(kept) != 1 {
+		t.Fatalf("got %d containers with the logs of the failed migration, want 1", len(kept))
+	}
+	dockerCmd(t, "rm", kept[0])
+
+	// The database has to be updated before the migration runs.
+	apply("echo 2 >/data/version", exitSafe, "✓ the migration ran on the live stack", "APPLIED")
+	if v := version(); v != "2" {
+		t.Errorf("the live data has version %q", v)
+	}
+	if image := dockerCmd(t, "inspect", "--format", "{{.Config.Image}}", project+"-db-1"); image != ref+":db2" {
+		t.Errorf("the database runs %s", image)
+	}
+	if left := migrations(); len(left) > 0 {
+		t.Errorf("containers were left behind: %v", left)
+	}
+}

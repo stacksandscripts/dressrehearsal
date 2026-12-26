@@ -30,6 +30,14 @@ func (r *rehearsal) apply(ctx context.Context, in Input) *Applied {
 	}
 	a.Touched = true
 	// Stopping half-way could leave the stack down, so Ctrl+C has to wait.
+	if r.migration != nil {
+		err := r.migrateLive(context.WithoutCancel(ctx), in)
+		in.Step("the migration ran on the live stack", err == nil)
+		if err != nil {
+			a.Problems = []string{err.Error()}
+			return a
+		}
+	}
 	upErr := stack.Up(context.WithoutCancel(ctx), r.d, in.Project, names)
 	in.Step("the update is on the live stack", upErr == nil)
 
@@ -64,7 +72,10 @@ func (r *rehearsal) tagImages(ctx context.Context, in Input) error {
 	}
 	type tag struct{ name, image, old string }
 	var tags []tag
-	for _, s := range r.services {
+	for _, s := range r.all() {
+		if s.base != nil {
+			continue // the same image as that service
+		}
 		name := s.change.NewImage
 		if s.change.BuiltLocally {
 			name = s.change.OldImage

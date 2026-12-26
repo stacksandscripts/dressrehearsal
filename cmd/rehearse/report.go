@@ -32,6 +32,7 @@ type report struct {
 	Reasons   []string        `json:"reasons"`
 	NotTested []string        `json:"not_tested"`
 	Services  []serviceReport `json:"services"`
+	Migration string          `json:"migration,omitempty"` // the service whose migration command runs first
 	Notes     []string        `json:"notes"`
 	Copied    []copyReport    `json:"copied"`
 	Bytes     int64           `json:"copied_bytes"`
@@ -96,6 +97,10 @@ func (r *report) found(changes []stack.Change, s *stack.Settings, unset []string
 		})
 	}
 	w.Flush()
+	if s.Migrate != nil {
+		r.Migration = s.Migrate.Service
+		fmt.Fprintf(r.progress, "\nBefore the updated app starts, the migration command of %s runs (%s).\n", r.Migration, stack.SettingsFile)
+	}
 	if len(unset) > 0 {
 		note := "the Compose file uses variables that aren't set here: " + strings.Join(unset, ", ")
 		r.Notes = append(r.Notes, note)

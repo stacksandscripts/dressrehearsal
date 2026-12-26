@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/stacksandscripts/dressrehearsal/internal/stack"
 )
 
 // A health check often shows no more than that a process is running. So the
@@ -101,6 +103,10 @@ func (r *rehearsal) brokenPages(ctx context.Context, all []container, networkFor
 	if err != nil {
 		return nil, err
 	}
+	hint := ""
+	if r.settings.Migrate == nil {
+		hint = "; if a separate command migrates its data, name that under migrate in " + stack.SettingsFile
+	}
 	var problems []problem
 	for _, address := range slices.Sorted(maps.Keys(pages)) {
 		name := pages[address].name
@@ -108,7 +114,7 @@ func (r *rehearsal) brokenPages(ctx context.Context, all []container, networkFor
 		case status == 0:
 			problems = append(problems, problem{fmt.Sprintf("%s's start page worked before the update, but gives no answer after it", name), true})
 		case status >= 500:
-			problems = append(problems, problem{fmt.Sprintf("%s's start page worked before the update, but gives a server error after it (status %d)", name, status), true})
+			problems = append(problems, problem{fmt.Sprintf("%s's start page worked before the update, but gives a server error after it (status %d)%s", name, status, hint), true})
 		}
 	}
 	return problems, nil

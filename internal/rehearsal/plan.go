@@ -28,6 +28,7 @@ type service struct {
 	beforeImage, afterImage   string
 	startEmpty, withoutDevice bool
 	published                 []port
+	base                      *service // for a migration, the running service it uses
 }
 
 // port is one that the Compose file publishes.
