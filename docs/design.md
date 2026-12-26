@@ -334,5 +334,5 @@ There is no fixed minimum Docker version. Where `isolated` gateway mode doesn't 
 - Recheck GitHub for competing tools.
 - Ask people who run Compose servers, for example on r/selfhosted, whether they would use it.
 - Check domains, Docker Hub, Homebrew and trademarks for the name.
-- Choose a licence, and include the notices of the libraries used.
+- Include the notices of the libraries used. The project itself uses the MIT license.
 - Run it on real updates for one to two weeks.

@@ -32,7 +32,7 @@ SAFE: the update to uptime-kuma worked on a copy of your data.
 
 > **Early development.** It has been tried on throwaway installs of real apps, but not yet over time on servers people depend on. Keep backups.
 
-**Contents:** [Why](#why) · [Quick start](#quick-start) · [How it works](#how-it-works) · [How it decides](#how-it-decides) · [Limits](#limits) · [Commands](#commands-and-exit-codes) · [Configuration](#configuration) · [Applying](#applying-an-update) · [Automation](#automation) · [Safety and privacy](#safety-and-privacy) · [Troubleshooting](#troubleshooting) · [Development](#development)
+**Contents:** [Why](#why) · [Quick start](#quick-start) · [How it works](#how-it-works) · [How it decides](#how-it-decides) · [Limits](#limits) · [Commands](#commands-and-exit-codes) · [Configuration](#configuration) · [Applying](#applying-an-update) · [Automation](#automation) · [Safety and privacy](#safety-and-privacy) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license)
 
 ## Why
 
@@ -335,3 +335,7 @@ Pull requests go to the `develop` branch. Read [the design](docs/design.md) firs
 - [`rehearse.yml` reference](docs/configuration.md): the rules for each setting
 - [When the result isn't "safe"](docs/troubleshooting.md): what each message means
 - [Design](docs/design.md): the decisions behind it, and what was tested
+
+## License
+
+[MIT](LICENSE)
