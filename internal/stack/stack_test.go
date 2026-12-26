@@ -270,15 +270,19 @@ timeout: 90s
 
 // The examples in the documentation have to work when somebody copies them.
 func TestDocumentedSettings(t *testing.T) {
-	page, err := os.ReadFile("../../docs/configuration.md")
-	if err != nil {
-		t.Fatal(err)
+	var examples []string
+	for _, path := range []string{"../../README.md", "../../docs/configuration.md"} {
+		page, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := strings.Split(string(page), "```yaml\n")[1:]
+		if len(found) == 0 {
+			t.Errorf("found no examples in %s", path)
+		}
+		examples = append(examples, found...)
 	}
 	cfg := &Config{Services: map[string]map[string]json.RawMessage{"app": nil, "cache": nil, "transcoder": nil}}
-	examples := strings.Split(string(page), "```yaml\n")[1:]
-	if len(examples) == 0 {
-		t.Fatal("found no examples")
-	}
 	for _, e := range examples {
 		e, _, _ = strings.Cut(e, "```")
 		dir := t.TempDir()
